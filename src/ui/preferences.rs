@@ -599,7 +599,7 @@ impl State {
             scroll: 0.0,
             list: None,
             list_scroll: 0.0,
-            search: TextField::default(),
+            search: search_field(),
             focused: false,
             blink: Instant::now(),
             blink_on: true,
@@ -1234,7 +1234,7 @@ impl Ui {
             Target::Category(c) => {
                 st.category = c;
                 st.scroll = 0.0;
-                st.search = TextField::default();
+                st.search = search_field();
                 None
             }
             Target::Pick(ctl, i) => {
@@ -1309,23 +1309,18 @@ impl Ui {
         match key {
             VK_ESCAPE if st.list.is_some() => st.list = None,
             VK_ESCAPE if !f.text.is_empty() => {
-                *f = TextField::default();
+                *f = search_field();
                 st.scroll = 0.0;
             }
             VK_ESCAPE => self.close_preferences(),
-            VK_LEFT => f.left(shift, ctrl),
-            VK_RIGHT => f.right(shift, ctrl),
-            VK_HOME => f.move_to(0, shift),
-            VK_END => f.move_to(usize::MAX, shift),
-            VK_BACK => f.backspace(ctrl),
-            VK_DELETE => f.delete(ctrl),
-            VK_A if ctrl => f.select_all(),
+            _ if f.key(key, shift, ctrl) => {}
             _ => return,
         }
         if let Some(st) = self.preferences.as_mut() {
             st.blink = Instant::now();
             // New results start at the top.
             if st.search.text != before {
+                st.focused = true;
                 st.scroll = 0.0;
                 st.list = None;
             }
@@ -1339,7 +1334,6 @@ impl Ui {
         };
         if let Some(c) = char::from_u32(c).filter(|c| !c.is_control())
             && st.typing
-            && st.search.text.chars().count() < 60
         {
             st.search.insert(c.encode_utf8(&mut [0; 4]));
             st.focused = true;
@@ -1363,7 +1357,8 @@ impl Ui {
                 st.list_scroll = (st.list_scroll + dy).clamp(0.0, l.max_scroll);
             }
             Some(_) => {}
-            None => st.scroll = (st.scroll + dy).clamp(0.0, g.max_scroll),
+            // From where the page shows: a scroll left past the end lays out at the end.
+            None => st.scroll = (st.scroll.min(g.max_scroll) + dy).clamp(0.0, g.max_scroll),
         }
         self.relayout = true;
     }
@@ -1899,6 +1894,11 @@ impl Painter {
     }
 }
 
+/// An empty search box; it takes 60 characters.
+fn search_field() -> TextField {
+    TextField::with_max(60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2013,6 +2013,24 @@ mod tests {
         let (cx, cy) = centre(item);
         let hit = g.hit(g.origin.0 + cx * g.scale, g.origin.1 + cy * g.scale);
         assert_eq!(hit, Target::Category(Category::Recording));
+    }
+
+    /// A scroll left past the end (the search narrowed, the window grew) draws at the end, and
+    /// the wheel goes on from there rather than from the stale value.
+    #[test]
+    fn the_wheel_scrolls_from_where_the_page_shows() {
+        let mut ui = Ui::new();
+        ui.layout = Layout::new(1280.0, 720.0, true, false);
+        ui.open_preferences(Prefs::default(), vec!["Default".into()], Category::Playback);
+        let st = ui.preferences.as_mut().unwrap();
+        // Every setting with an "e" in it: more than a window's worth.
+        st.search = TextField::new("e");
+        st.scroll = 100_000.0;
+        ui.layout.add_preferences(ui.preferences.as_ref().unwrap());
+        let max = ui.layout.preferences.as_ref().unwrap().max_scroll;
+        assert!(max > 60.0);
+        ui.scroll_preferences(0.0, 0.0, 1.0);
+        assert_eq!(ui.preferences.as_ref().unwrap().scroll, max - 60.0);
     }
 
     #[test]

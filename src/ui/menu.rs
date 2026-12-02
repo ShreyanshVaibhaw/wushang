@@ -29,6 +29,8 @@ const PLAIN_X: f32 = 18.0;
 const KEY_R: f32 = 20.0;
 const MARK_R: f32 = 31.0;
 const SUB_W: f32 = 265.0;
+/// Between a button and the menu it opens.
+const BUTTON_GAP: f32 = 4.0;
 /// Gap between a menu and its submenu.
 const SUB_GAP: f32 = 2.0;
 /// Room kept between a menu and the window's edges.
@@ -337,6 +339,9 @@ struct Open {
     kind: Kind,
     items: Vec<Item>,
     at: (f32, f32),
+    /// Where the menu's bottom goes when it has to open upwards: `at`'s y for a point, the top
+    /// of the button it opened from, which it mustn't cover.
+    up: f32,
     /// The row of each level whose submenu is open; levels = path.len() + 1.
     path: Vec<usize>,
     /// The highlighted row of each level.
@@ -405,6 +410,20 @@ pub struct State {
 impl State {
     /// Opens `items` with its top-left corner at (x, y), or flipped to stay in the window.
     pub fn open(&mut self, kind: Kind, items: Vec<Item>, x: f32, y: f32) {
+        self.open_at(kind, items, (x, y), y);
+    }
+
+    /// Opens `items` under `button`, or above it when there's no room below.
+    pub fn open_from(&mut self, kind: Kind, items: Vec<Item>, button: Rect) {
+        self.open_at(
+            kind,
+            items,
+            (button.l, button.b + BUTTON_GAP),
+            button.t - BUTTON_GAP,
+        );
+    }
+
+    fn open_at(&mut self, kind: Kind, items: Vec<Item>, at: (f32, f32), up: f32) {
         // The sorting options open on the current choice, as in the design.
         let active = (kind == Kind::Sort)
             .then(|| items.iter().position(|i| i.checked))
@@ -412,7 +431,8 @@ impl State {
         self.open = Some(Open {
             kind,
             items,
-            at: (x, y),
+            at,
+            up,
             path: Vec::new(),
             active: vec![active],
             scroll: vec![0.0],
@@ -426,6 +446,16 @@ impl State {
 
     pub fn is_open(&self) -> bool {
         self.open.is_some()
+    }
+
+    /// The open menu's kind and its top level's labels.
+    #[cfg(test)]
+    pub fn shown(&self) -> Option<(Kind, Vec<&str>)> {
+        let open = self.open.as_ref()?;
+        Some((
+            open.kind,
+            open.items.iter().map(|i| i.label.as_str()).collect(),
+        ))
     }
 
     /// The pointer moved over `target`, or off the menu. True when something changed.
@@ -602,10 +632,11 @@ impl State {
 }
 
 /// Where a `w` x `h` menu opened at (x, y) goes: right of and below the point, flipped left or up
-/// where it would leave `bounds`, and pushed inside when it fits neither way. A menu taller than
-/// `bounds` gets their height and scrolls.
-pub fn place(x: f32, y: f32, w: f32, h: f32, bounds: Rect) -> Rect {
-    let h = h.min(bounds.h());
+/// where it would leave `bounds`. Flipped up, its bottom is at `up`: `y` for a point, above the
+/// button for a button's menu. A point's menu that fits neither way is pushed inside, over the
+/// point; a button's takes the roomier side, never covering the button. A menu that ends up
+/// shorter than its rows scrolls.
+pub fn place(x: f32, (y, up): (f32, f32), w: f32, h: f32, bounds: Rect) -> Rect {
     let l = if x + w <= bounds.r {
         x
     } else if x - w >= bounds.l {
@@ -613,12 +644,18 @@ pub fn place(x: f32, y: f32, w: f32, h: f32, bounds: Rect) -> Rect {
     } else {
         (bounds.r - w).max(bounds.l)
     };
-    let t = if y + h <= bounds.b {
-        y
-    } else if y - h >= bounds.t {
-        y - h
+    let (below, above) = (bounds.b - y, up - bounds.t);
+    let (t, h) = if h <= below {
+        (y, h)
+    } else if h <= above {
+        (up - h, h)
+    } else if up >= y {
+        let h = h.min(bounds.h());
+        ((bounds.b - h).max(bounds.t), h)
+    } else if below >= above {
+        (y, below)
     } else {
-        (bounds.b - h).max(bounds.t)
+        (bounds.t, above)
     };
     Rect::new(l, t, l + w, t + h)
 }
@@ -671,7 +708,7 @@ impl Geometry {
             let items = o.level_items(level);
             let content = 2.0 * PAD + items.iter().map(Item::height).sum::<f32>();
             let frame = match levels.last() {
-                None => place(o.at.0, o.at.1, o.kind.width(), content, bounds),
+                None => place(o.at.0, (o.at.1, o.up), o.kind.width(), content, bounds),
                 Some(parent) => {
                     let row = o.path[level - 1];
                     let r = parent.rows.iter().find(|(i, _)| *i == row).map(|(_, r)| *r);
@@ -1061,26 +1098,43 @@ pub fn entry_menu(
         }
         Entry::Media { path, .. } => Some((Kind::File, file_menu(path, playlists, within))),
         Entry::Folder {
-            place: Place::Playlist(name),
+            place: Place::Podcasts | Place::Radio,
             ..
-        } => Some((Kind::Playlist, playlist_menu(name, items, tracks))),
-        Entry::Folder {
-            place: Place::Podcast(url),
-            ..
-        } => {
+        } => None,
+        Entry::Folder { place, .. } if has_place_menu(place) => place_menu(place, items, tracks),
+        // A list of places (Songs, an album) as an entry: adding and resyncing still apply.
+        Entry::Folder { place, .. } => Some((Kind::Folder, folder_menu(place, tracks))),
+        Entry::Header { .. } | Entry::Action { .. } => None,
+    }
+}
+
+/// The menu of the page at `place`, which the library header's "..." opens: what a right-click
+/// on the place's own entry shows. `items` are a playlist's files. Pages that only list other
+/// places (Home, Recent, Songs...) have none.
+pub fn place_menu(
+    place: &Place,
+    items: &[PathBuf],
+    tracks: Option<(String, TrackPrefs)>,
+) -> Option<(Kind, Vec<Item>)> {
+    match place {
+        Place::Playlist(name) => Some((Kind::Playlist, playlist_menu(name, items, tracks))),
+        Place::Podcast(url) => {
             let forget = MenuAction::ForgetAddress(NetKind::Podcast, url.clone());
             Some((
                 Kind::Folder,
                 vec![Item::new("Remove Podcast", forget).icon(Icon::Delete)],
             ))
         }
-        Entry::Folder {
-            place: Place::Podcasts | Place::Radio,
-            ..
-        } => None,
-        Entry::Folder { place, .. } => Some((Kind::Folder, folder_menu(place, tracks))),
-        Entry::Header { .. } | Entry::Action { .. } => None,
+        Place::Folder(..) | Place::Videos | Place::Music => {
+            Some((Kind::Folder, folder_menu(place, tracks)))
+        }
+        _ => None,
     }
+}
+
+/// Whether the page at `place` has a menu for the header's "...".
+pub fn has_place_menu(place: &Place) -> bool {
+    place_menu(place, &[], None).is_some()
 }
 
 /// "Add to Playlist"'s submenu for `path`.
@@ -1464,21 +1518,35 @@ mod tests {
     fn menus_open_at_the_point_and_flip_at_the_edges() {
         // Room on both sides: right of and below the point.
         assert_eq!(
-            place(100.0, 50.0, 265.0, 300.0, WINDOW),
+            place(100.0, (50.0, 50.0), 265.0, 300.0, WINDOW),
             Rect::new(100.0, 50.0, 365.0, 350.0)
         );
         // Near the right edge it opens to the left, near the bottom upwards.
         assert_eq!(
-            place(900.0, 600.0, 265.0, 300.0, WINDOW),
+            place(900.0, (600.0, 600.0), 265.0, 300.0, WINDOW),
             Rect::new(635.0, 300.0, 900.0, 600.0)
         );
         // Fits neither way: pushed inside.
         assert_eq!(
-            place(200.0, 350.0, 265.0, 500.0, WINDOW),
+            place(200.0, (350.0, 350.0), 265.0, 500.0, WINDOW),
             Rect::new(200.0, 200.0, 465.0, 700.0)
         );
+        // A button's menu that can't open below stands on the button instead of covering it,
+        // and one that fits neither way takes the roomier side and scrolls.
+        assert_eq!(
+            place(100.0, (640.0, 600.0), 265.0, 300.0, WINDOW),
+            Rect::new(100.0, 300.0, 365.0, 600.0)
+        );
+        assert_eq!(
+            place(100.0, (640.0, 600.0), 265.0, 650.0, WINDOW),
+            Rect::new(100.0, 0.0, 365.0, 600.0)
+        );
+        assert_eq!(
+            place(100.0, (100.0, 60.0), 265.0, 650.0, WINDOW),
+            Rect::new(100.0, 100.0, 365.0, 700.0)
+        );
         // Taller than the window: as tall as the window, scrolling.
-        assert_eq!(place(10.0, 10.0, 290.0, 900.0, WINDOW).h(), 700.0);
+        assert_eq!(place(10.0, (10.0, 10.0), 290.0, 900.0, WINDOW).h(), 700.0);
     }
 
     #[test]

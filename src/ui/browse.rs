@@ -4,8 +4,10 @@
 
 use windows_numerics::Vector2;
 
+use super::dialog::TextField;
 use super::*;
 use crate::library::{Crumb, Entry, Library, MediaKind, Place};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK_RETURN};
 
 pub const SECTIONS: [Section; 6] = [
     Section::Home,
@@ -192,7 +194,8 @@ pub struct Browse {
     pub scroll: f32,
     pub grid: bool,
     pub sort: SortMode,
-    pub search: String,
+    pub search: TextField,
+    /// The search box has focus: typing goes to it.
     pub searching: bool,
     /// The place or the library changed: reload the entries.
     pub stale: bool,
@@ -214,7 +217,7 @@ impl Browse {
             scroll: 0.0,
             grid: true,
             sort: SortMode::default(),
-            search: String::new(),
+            search: TextField::default(),
             searching: false,
             stale: true,
             context: None,
@@ -246,7 +249,7 @@ impl Browse {
 
     fn arrived(&mut self) {
         self.scroll = 0.0;
-        self.search.clear();
+        self.search = TextField::default();
         self.searching = false;
         self.stale = true;
     }
@@ -273,7 +276,7 @@ impl Browse {
 
     /// Re-filters and re-sorts after the search text or sort order changed.
     pub fn apply(&mut self) {
-        let needle = self.search.to_lowercase();
+        let needle = self.search.text.to_lowercase();
         let searching = !needle.is_empty();
         let (actions, mut rest): (Vec<Entry>, Vec<Entry>) = self
             .all
@@ -295,6 +298,38 @@ impl Browse {
         }
         self.entries = actions;
         self.entries.append(&mut rest);
+    }
+
+    /// A character typed into the search box; true when it went in.
+    pub fn search_char(&mut self, c: u32) -> bool {
+        let Some(c) = char::from_u32(c).filter(|c| !c.is_control()) else {
+            return false;
+        };
+        self.search.insert(c.encode_utf8(&mut [0; 4]));
+        self.scroll = 0.0;
+        self.apply();
+        true
+    }
+
+    /// A key while the search box has focus: Esc clears the search and leaves the box, Enter
+    /// keeps it and leaves, the rest edit it as a dialog's field. True when the page changed.
+    pub fn search_key(&mut self, key: VIRTUAL_KEY, shift: bool, ctrl: bool) -> bool {
+        let before = self.search.text.clone();
+        match key {
+            VK_ESCAPE => {
+                self.search = TextField::default();
+                self.searching = false;
+            }
+            VK_RETURN => self.searching = false,
+            _ if self.search.key(key, shift, ctrl) => {}
+            _ => return false,
+        }
+        // New results start at the top.
+        if self.search.text != before {
+            self.scroll = 0.0;
+            self.apply();
+        }
+        true
     }
 
     /// Folders and files on the page, as the header counts them.
@@ -335,6 +370,22 @@ impl Browse {
             self.place,
             Place::Videos | Place::Music | Place::Playlists | Place::Playlist(_)
         )
+    }
+}
+
+impl Ui {
+    /// Whether typing goes to the library's search box: it has focus, and the library shows.
+    pub fn search_focused(&self) -> bool {
+        self.browse.searching && self.page == Page::Library
+    }
+
+    /// After a new layout: a scroll left past the library's end (a list that shrank, a window
+    /// that grew), which the layout drew at the end, comes back to the end, so the wheel goes
+    /// on from where the page shows.
+    pub fn settle_library_scroll(&mut self) {
+        if self.layout.page == Page::Library || self.layout.has_overlay() {
+            self.browse.scroll = self.browse.scroll.min(self.layout.browse.max_scroll);
+        }
     }
 }
 
@@ -404,13 +455,19 @@ pub(super) fn layout(
     buttons.push((Hit::Back, Rect::around(248.0, HEADER_CY, 32.0)));
     buttons.push((Hit::Forward, Rect::around(284.0, HEADER_CY, 32.0)));
 
-    // The right-hand cluster, from the window edge in.
-    let add = b.can_add();
-    buttons.push((Hit::HeaderMore, Rect::around(w - 32.0, HEADER_CY, 32.0)));
-    if add {
-        buttons.push((Hit::AddHere, Rect::around(w - 68.0, HEADER_CY, 32.0)));
+    // The right-hand cluster, from the window edge in: "..." when the page has a menu, +
+    // where something can be added, then the search box.
+    let mut cx = w - 32.0;
+    for (hit, on) in [
+        (Hit::HeaderMore, super::menu::has_place_menu(&b.place)),
+        (Hit::AddHere, b.can_add()),
+    ] {
+        if on {
+            buttons.push((hit, Rect::around(cx, HEADER_CY, 32.0)));
+            cx -= 36.0;
+        }
     }
-    let search_r = w - if add { 101.0 } else { 65.0 };
+    let search_r = cx + 3.0;
     // The design's 323 DIPs from 1615 wide; narrower windows give the breadcrumb the room.
     let search_w = (w * 0.2).clamp(160.0, SEARCH_W);
     let search = Rect::new(search_r - search_w, 60.0, search_r, 95.0);
@@ -433,12 +490,13 @@ pub(super) fn layout(
         w - CONTENT_RIGHT_GAP,
         height - 8.0,
     );
-    let (tiles, bottom) = if b.grid {
-        grid(&b.entries, content, b.scroll)
-    } else {
-        list(&b.entries, content, FIRST_ROW - b.scroll)
-    };
-    let max_scroll = (bottom + b.scroll - content.b).max(0.0);
+    let (tiles, max_scroll) = scrolled(b.scroll, content, |scroll| {
+        if b.grid {
+            grid(&b.entries, content, scroll)
+        } else {
+            list(&b.entries, content, FIRST_ROW - scroll)
+        }
+    });
 
     // The card's queue gets the room above it, short of the title bar.
     let card = card.map(|queue| {
@@ -486,8 +544,10 @@ pub(super) fn overlay(p: &Painter, l: &mut Layout, b: &Browse) {
         .push((Hit::Back, Rect::around(x0 + 32.0, cy, 32.0)));
     l.buttons
         .push((Hit::Forward, Rect::around(x0 + 68.0, cy, 32.0)));
-    l.buttons
-        .push((Hit::HeaderMore, Rect::around(x0 + 308.0, cy, 32.0)));
+    if super::menu::has_place_menu(&b.place) {
+        l.buttons
+            .push((Hit::HeaderMore, Rect::around(x0 + 308.0, cy, 32.0)));
+    }
     l.buttons
         .push((Hit::OpenLibrary, Rect::around(x0 + 344.0, cy, 32.0)));
     let tools = t + OVERLAY_TOOLS;
@@ -505,11 +565,13 @@ pub(super) fn overlay(p: &Painter, l: &mut Layout, b: &Browse) {
         panel.r - 10.0,
         panel.b,
     );
-    let (tiles, bottom) = list(&b.entries, content, t + OVERLAY_FIRST_ROW - b.scroll);
+    let (tiles, max_scroll) = scrolled(b.scroll, content, |scroll| {
+        list(&b.entries, content, t + OVERLAY_FIRST_ROW - scroll)
+    });
     l.browse = Geometry {
         content,
         tiles,
-        max_scroll: (bottom + b.scroll - content.b).max(0.0),
+        max_scroll,
         crumbs,
         elided,
         count: Rect::new(x0 + 20.0, tools - 14.0, x0 + 200.0, tools + 14.0),
@@ -518,6 +580,23 @@ pub(super) fn overlay(p: &Painter, l: &mut Layout, b: &Browse) {
         header_cy: cy,
         overlay: Some(panel),
     };
+}
+
+/// The tiles `place` lays out at `scroll`, and how far the page can scroll. A scroll past the
+/// end (left by a list that shrank or a window that grew; only the wheel clamps it) lays out
+/// at the end instead.
+fn scrolled(
+    scroll: f32,
+    content: Rect,
+    place: impl Fn(f32) -> (Vec<Tile>, f32),
+) -> (Vec<Tile>, f32) {
+    let (tiles, bottom) = place(scroll);
+    let max_scroll = (bottom + scroll - content.b).max(0.0);
+    if scroll > max_scroll {
+        (place(max_scroll).0, max_scroll)
+    } else {
+        (tiles, max_scroll)
+    }
 }
 
 fn rail_icon(panel: Rect, i: usize) -> Rect {
@@ -714,6 +793,8 @@ pub(super) struct Resources {
     /// The overlay panel's list, a shade lighter than the page.
     list_bg: ID2D1SolidColorBrush,
     search_bg: ID2D1SolidColorBrush,
+    /// The search box's selected text.
+    selection: ID2D1SolidColorBrush,
     line: ID2D1SolidColorBrush,
     label: ID2D1SolidColorBrush,
     dim: ID2D1SolidColorBrush,
@@ -776,6 +857,7 @@ impl Resources {
             panel: brush(BG_PANEL, 1.0)?,
             list_bg: brush(0x0F0F0F, 1.0)?,
             search_bg: brush(BG_SEARCH, 1.0)?,
+            selection: brush(ACCENT, 0.35)?,
             line: brush(LINE, 1.0)?,
             label: brush(FG_LABEL, 1.0)?,
             dim: brush(FG_DIM, 1.0)?,
@@ -1021,20 +1103,38 @@ impl Painter {
             rt.FillRoundedRectangle(&rounded(field, 6.0), &r.search_bg);
             self.icon(ctx, &i.search, field.l + 5.0, HEADER_CY - 12.0, false);
             let text_area = Rect::new(field.l + 40.0, field.t, field.r - 10.0, field.b);
-            if b.search.is_empty() && !b.searching {
+            let f = &b.search;
+            if f.text.is_empty() && !b.searching {
                 self.text_in(rt, "Search", &r.placeholder, text_area, &r.faint);
             } else {
-                self.text_in(rt, &b.search, &r.name, text_area, &r.label);
+                rt.PushAxisAlignedClip(&text_area.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+                // Scrolled to keep the caret in view once the text outgrows the box.
+                let caret_x = self.measure(&f.text[..f.caret()], &r.name);
+                let x0 = text_area.l - (caret_x - (text_area.w() - 2.0)).max(0.0);
+                let sel = f.selection();
+                if b.searching && !sel.is_empty() {
+                    let a = self.measure(&f.text[..sel.start], &r.name);
+                    let z = self.measure(&f.text[..sel.end], &r.name);
+                    let band = Rect::new(x0 + a, HEADER_CY - 10.0, x0 + z, HEADER_CY + 10.0);
+                    rt.FillRectangle(&band.d2d(), &r.selection);
+                }
+                let line = Rect::new(x0, text_area.t, x0 + 10_000.0, text_area.b);
+                self.text_in(rt, &f.text, &r.name, line, &r.label);
                 if b.searching {
-                    let x = text_area.l + self.measure(&b.search, &r.name) + 1.0;
+                    let x = (x0 + caret_x).round() + 1.0;
                     let caret = Rect::new(x, HEADER_CY - 9.0, x + 1.0, HEADER_CY + 9.0);
                     rt.FillRectangle(&caret.d2d(), &r.label);
                 }
+                rt.PopAxisAlignedClip();
             }
-            if b.can_add() {
-                self.icon(ctx, &i.add, w - 80.0, HEADER_CY - 12.0, false);
+            // Where the layout put them, if it did.
+            let shown = |hit| Some(l.button(hit)).filter(|r| r.w() > 0.0);
+            if let Some(add) = shown(Hit::AddHere) {
+                self.icon(ctx, &i.add, add.l + 4.0, add.t + 4.0, false);
             }
-            self.icon(ctx, &i.more_panel, w - 41.0, HEADER_CY - 9.0, false);
+            if let Some(more) = shown(Hit::HeaderMore) {
+                self.icon(ctx, &i.more_panel, more.l + 7.0, more.t + 7.0, false);
+            }
             let divider = Rect::new(CONTENT_L, DIVIDER, w - CONTENT_RIGHT_GAP, DIVIDER + 1.0);
             rt.FillRectangle(&divider.d2d(), &r.line);
         }
@@ -1172,7 +1272,9 @@ impl Painter {
             );
             self.crumbs(rt, s);
             let more = at(Hit::HeaderMore);
-            self.icon(ctx, &i.more_panel, more.l + 7.0, more.t + 7.0, false);
+            if more.w() > 0.0 {
+                self.icon(ctx, &i.more_panel, more.l + 7.0, more.t + 7.0, false);
+            }
             let open = at(Hit::OpenLibrary);
             // The design mirrors it so the arrow points up and right.
             self.icon(
@@ -1496,5 +1598,74 @@ mod tests {
         assert_eq!(labels(&b.entries), ["Add", "x", "y"]);
         assert!(!b.has_artists());
         assert!(!b.has_albums());
+    }
+
+    /// A list that shrank or a window that grew can leave the scroll past the page's end;
+    /// `scrolled` lays it out at the end and `settle_library_scroll` brings the stored scroll back.
+    #[test]
+    fn the_page_never_draws_past_its_end() {
+        let entries: Vec<Entry> = (0..60).map(|i| file(&format!("{i}"), None, None)).collect();
+        let content = Rect::new(CONTENT_L, DIVIDER + 1.0, 1280.0 - CONTENT_RIGHT_GAP, 712.0);
+        for is_grid in [true, false] {
+            let place = |scroll| {
+                if is_grid {
+                    grid(&entries, content, scroll)
+                } else {
+                    list(&entries, content, FIRST_ROW - scroll)
+                }
+            };
+            let (past_tiles, max) = scrolled(100_000.0, content, place);
+            assert!(max > 0.0);
+            let (end_tiles, _) = scrolled(max, content, place);
+            let rects = |ts: &[Tile]| ts.iter().map(|t| (t.thumb, t.label)).collect::<Vec<_>>();
+            assert_eq!(rects(&past_tiles), rects(&end_tiles));
+        }
+
+        let mut ui = Ui::new();
+        ui.page = Page::Library;
+        ui.layout.page = Page::Library;
+        ui.layout.browse.max_scroll = 400.0;
+        ui.browse.scroll = 100_000.0;
+        ui.settle_library_scroll();
+        assert_eq!(ui.browse.scroll, 400.0);
+        ui.scroll(-60.0);
+        assert_eq!(ui.browse.scroll, 340.0);
+    }
+
+    /// The search box edits as a dialog's field does, and new results start at the top.
+    #[test]
+    fn the_search_box_edits_like_a_field() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_LEFT};
+        let mut b = Browse::new();
+        b.place = Place::Videos;
+        b.all = vec![dir("road trip"), dir("road works"), dir("home")];
+        b.searching = true;
+        for c in "road trip".chars() {
+            assert!(b.search_char(c as u32));
+        }
+        assert!(!b.search_char(8), "Backspace comes as a key");
+        assert_eq!(labels(&b.entries), ["road trip"]);
+        b.scroll = 300.0;
+        assert!(b.search_key(VK_BACK, false, true));
+        assert_eq!(b.search.text, "road ");
+        assert_eq!(labels(&b.entries), ["road trip", "road works"]);
+        assert_eq!(b.scroll, 0.0);
+        assert!(b.search_key(VK_LEFT, true, true));
+        assert_eq!(b.search.selected(), "road ");
+        assert!(b.search_key(VK_ESCAPE, false, false));
+        assert_eq!((b.search.text.as_str(), b.searching), ("", false));
+        assert_eq!(b.entries.len(), 3);
+    }
+
+    /// The search box has the keys only while the library shows it: playing a result leaves
+    /// it behind, and Space then pauses.
+    #[test]
+    fn the_search_box_has_focus_only_on_the_library() {
+        let mut ui = Ui::new();
+        ui.show(Page::Library);
+        ui.browse.searching = true;
+        assert!(ui.search_focused());
+        ui.show(Page::Player);
+        assert!(!ui.search_focused());
     }
 }

@@ -2622,6 +2622,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     renderer.add_dialog(&mut layout, d);
                 }
                 ui.layout = layout;
+                ui.settle_library_scroll();
                 ui.relayout = false;
                 ui.dirty = true;
                 ui.sync_menu();
@@ -3079,6 +3080,25 @@ fn show_player() {
     }
 }
 
+/// Files in `place` when it is a playlist, for its context menu.
+fn place_items(app: &App, place: &Place) -> Vec<PathBuf> {
+    match place {
+        Place::Playlist(name) => app.library.playlist_items(name),
+        _ => Vec::new(),
+    }
+}
+
+/// Saved track preferences for `place`, when it is a folder or playlist.
+fn place_tracks(app: &App, place: &Place) -> Option<(String, library::TrackPrefs)> {
+    let scope = match place {
+        Place::Folder(_, dir) => library::folder_scope(dir),
+        Place::Playlist(name) => library::playlist_scope(name),
+        _ => return None,
+    };
+    let prefs = app.library.track_prefs(&scope);
+    Some((scope, prefs))
+}
+
 /// Builds and opens the menu for a click on `hit`.
 fn open_menu(app: &mut App, hit: Hit, at: (f32, f32)) {
     use ui::menu::{self, Kind};
@@ -3105,6 +3125,14 @@ fn open_menu(app: &mut App, hit: Hit, at: (f32, f32)) {
             let items = menu::main_menu(&recent, p.names(), p.current(), &devices, converting);
             (Kind::Main, items)
         }
+        Hit::HeaderMore => {
+            let place = UI.with_borrow(|ui| ui.browse.place.clone());
+            let (items, tracks) = (place_items(app, &place), place_tracks(app, &place));
+            let Some(menu) = menu::place_menu(&place, &items, tracks) else {
+                return;
+            };
+            menu
+        }
         Hit::Sort => UI.with_borrow(|ui| {
             let b = &ui.browse;
             (
@@ -3129,29 +3157,11 @@ fn open_menu(app: &mut App, hit: Hit, at: (f32, f32)) {
             let Some(entry) = UI.with_borrow(|ui| ui.browse.entries.get(i).cloned()) else {
                 return;
             };
-            let items = match &entry {
-                Entry::Folder {
-                    place: Place::Playlist(name),
-                    ..
-                } => app.library.playlist_items(name),
-                _ => Vec::new(),
+            let (items, tracks) = match &entry {
+                Entry::Folder { place, .. } => (place_items(app, place), place_tracks(app, place)),
+                _ => (Vec::new(), None),
             };
             let place = UI.with_borrow(|ui| ui.browse.place.clone());
-            let scope = match &entry {
-                Entry::Folder {
-                    place: Place::Folder(_, dir),
-                    ..
-                } => Some(library::folder_scope(dir)),
-                Entry::Folder {
-                    place: Place::Playlist(name),
-                    ..
-                } => Some(library::playlist_scope(name)),
-                _ => None,
-            };
-            let tracks = scope.map(|s| {
-                let prefs = app.library.track_prefs(&s);
-                (s, prefs)
-            });
             let playlists = app.library.playlists();
             let Some((kind, mut menu)) =
                 menu::entry_menu(&entry, &playlists, &items, &place, tracks)
@@ -3207,9 +3217,7 @@ fn menu_action(app: &mut App, hwnd: HWND, action: MenuAction) {
             if app.session().is_some() {
                 UI.with_borrow_mut(|ui| {
                     ui.show(Page::Player);
-                    ui.panels
-                        .show(Some(Panel::Settings(tab)), Some(Hit::Settings));
-                    ui.relayout = true;
+                    ui.show_settings_popup(Panel::Settings(tab));
                 });
             }
         }
@@ -4380,18 +4388,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             UI.with_borrow_mut(|ui| {
-                let b = &mut ui.browse;
-                if !b.searching {
-                    return;
+                if ui.search_focused() && ui.browse.search_char(c) {
+                    ui.relayout = true;
                 }
-                match char::from_u32(c) {
-                    Some('\u{8}') => _ = b.search.pop(),
-                    Some(c) if !c.is_control() => b.search.push(c),
-                    _ => return,
-                }
-                b.scroll = 0.0;
-                b.apply();
-                ui.relayout = true;
             });
         }
         WM_KEYDOWN => {
@@ -4479,7 +4478,7 @@ fn act(hwnd: HWND, shared: &Shared, action: Option<Action>) {
         ui.dirty = true;
         // A click anywhere else takes focus from an empty search box.
         if ui.browse.searching
-            && ui.browse.search.is_empty()
+            && ui.browse.search.text.is_empty()
             && !matches!(action, Action::Click(Hit::Search))
         {
             ui.browse.searching = false;
@@ -4628,10 +4627,7 @@ fn use_tool(app: &mut App, hwnd: HWND, item: ui::ToolItem) {
         }
         // The speed slider is on the settings popup's Playback tab.
         T::Speed => UI.with_borrow_mut(|ui| {
-            let panel = ui::panels::Panel::Settings(ui::panels::SettingsTab::Playback);
-            ui.panels.show(Some(panel), Some(Hit::Settings));
-            ui.queue.open = false;
-            ui.relayout = true;
+            ui.show_settings_popup(Panel::Settings(ui::panels::SettingsTab::Playback));
         }),
         T::Quit => unsafe { _ = DestroyWindow(hwnd) },
         T::Preferences => open_preferences(app, Category::Playback),
@@ -4835,16 +4831,11 @@ fn on_key(hwnd: HWND, shared: &Shared, key: VIRTUAL_KEY) {
         return;
     }
     // While searching, keys type; Esc clears the search and Enter keeps it.
-    if UI.with_borrow(|ui| ui.browse.searching) {
-        UI.with_borrow_mut(|ui| match key {
-            VK_ESCAPE => {
-                ui.browse.search.clear();
-                ui.browse.searching = false;
-                ui.browse.apply();
+    if UI.with_borrow(Ui::search_focused) {
+        UI.with_borrow_mut(|ui| {
+            if ui.browse.search_key(key, shift, ctrl) {
                 ui.relayout = true;
             }
-            VK_RETURN => ui.browse.searching = false,
-            _ => {}
         });
         return;
     }
@@ -5650,6 +5641,42 @@ mod tests {
         );
         let n = app.tab().queue.items().len();
         assert_eq!(app.tab().opening.as_ref().unwrap().skips, Some(n));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Opening More Settings from a menu closes the queue, which shares its side.
+    #[test]
+    fn more_settings_closes_the_queue() {
+        let (mut app, dir, _one) = test_app("more-settings-queue");
+        assert!(app.play_file(&media("test_60s_noaudio.mp4")));
+        UI.with_borrow_mut(|ui| {
+            ui.show(Page::Player);
+            ui.toggle_queue();
+        });
+        let tab = ui::panels::SettingsTab::Video;
+        menu_action(&mut app, HWND::default(), MenuAction::Settings(tab));
+        let (queue, popup) = UI.with_borrow(|ui| (ui.queue.open, ui.panels.open));
+        assert_eq!((queue, popup), (false, Some(Panel::Settings(tab))));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The library header's "..." opens the menu of the page it is on, as a right-click on that
+    /// page's entry would, and isn't there on pages that have none.
+    #[test]
+    fn library_header_more_opens_the_pages_menu() {
+        let (mut app, dir, _one) = test_app("header-more");
+        app.library.create_playlist("Mix").unwrap();
+        let mix = Place::Playlist("Mix".to_owned());
+        UI.with_borrow_mut(|ui| {
+            ui.show(Page::Library);
+            ui.browse.go(mix.clone());
+        });
+        open_menu(&mut app, Hit::HeaderMore, (0.0, 0.0));
+        let shown = UI.with_borrow(|ui| ui.menu.shown().map(|(k, l)| (k, l[0].to_owned())));
+        assert_eq!(shown, Some((ui::menu::Kind::Playlist, "Play".to_owned())));
+        assert!(ui::menu::has_place_menu(&mix));
+        assert!(ui::menu::has_place_menu(&Place::Videos));
+        assert!(!ui::menu::has_place_menu(&Place::Recent));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

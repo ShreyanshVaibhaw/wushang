@@ -510,10 +510,11 @@ impl Ui {
         }
     }
 
-    /// Switches pages; the pointer may now be over something else.
+    /// Switches pages; the pointer may now be over something else, so a drag ends.
     pub fn show(&mut self, page: Page) {
         if self.page != page {
             self.page = page;
+            self.end_pointer();
             self.close_menu();
             self.panels.show(None, None);
             self.queue.open = false;
@@ -521,6 +522,13 @@ impl Ui {
             self.relayout = true;
             self.wake();
         }
+    }
+
+    /// Opens a settings popup tab on the player page, closing the queue that shares its side.
+    pub fn show_settings_popup(&mut self, panel: Panel) {
+        self.panels.show(Some(panel), Some(Hit::Settings));
+        self.queue.open = false;
+        self.relayout = true;
     }
 
     /// Scrolls the library by `dy` DIPs; the layout clamps it.
@@ -849,10 +857,10 @@ impl Ui {
                     self.menu_changed();
                     action.map(Action::Menu)
                 }
-                // Menus open under their button.
-                Some(h @ (Hit::More | Hit::Sort)) => {
+                // Menus open from their button; `open_menu` places them by it.
+                Some(h @ (Hit::More | Hit::Sort | Hit::HeaderMore)) => {
                     let r = self.layout.button(h);
-                    Some(Action::OpenMenu(h, r.l, r.b + 4.0))
+                    Some(Action::OpenMenu(h, r.l, r.b))
                 }
                 Some(h @ (Hit::Audio | Hit::Subtitles | Hit::Settings)) => {
                     // Its own button closes a popup; another button switches to its popup.
@@ -904,7 +912,8 @@ impl Ui {
         }
     }
 
-    /// Opens a menu at (x, y) for `hit`; an entry stays highlighted under its menu.
+    /// Opens a menu at (x, y) for `hit`, or under (or above) the button `hit` is; an entry stays
+    /// highlighted under its menu.
     pub fn open_menu(
         &mut self,
         kind: menu::Kind,
@@ -912,7 +921,12 @@ impl Ui {
         at: (f32, f32),
         hit: Hit,
     ) {
-        self.menu.open(kind, items, at.0, at.1);
+        match hit {
+            Hit::More | Hit::Sort | Hit::HeaderMore => {
+                self.menu.open_from(kind, items, self.layout.button(hit))
+            }
+            _ => self.menu.open(kind, items, at.0, at.1),
+        }
         self.browse.context = match hit {
             Hit::Entry(i) => Some(i),
             _ => None,
@@ -968,19 +982,26 @@ impl Ui {
         self.sync_menu();
     }
 
-    /// Hide UI: the bars, the popup and the sidebar panel go until the mouse moves.
+    /// Hide UI: the bars, the popup, the queue and the sidebar panel go until the mouse moves.
     pub fn hide_bars(&mut self) {
         self.hidden = true;
         self.overlay = false;
         self.panels.show(None, None);
+        if self.queue.open {
+            self.toggle_queue();
+        }
+        // The seek bar and volume wedge go with the bars, so a drag on them ends.
+        self.end_pointer();
         self.relayout = true;
     }
 
-    /// The tab on screen changed under the pointer: a seek bar drag, its preview and a pressed
-    /// button belonged to the tab before, so they end without acting.
+    /// What was under the pointer went away (another tab, page or the bars hiding): a drag, the
+    /// seek preview and a pressed button belonged to it, so they end without acting.
     pub fn end_pointer(&mut self) {
         self.pressed = None;
         self.drag = None;
+        // A queue row's press or drag too, which the next move would start again.
+        (self.queue.press, self.queue.drag) = (None, None);
         self.seek_preview = None;
         self.dirty = true;
     }
@@ -2409,6 +2430,83 @@ mod tests {
         }
         assert!(thumbs.get(&asleep).is_none());
         assert!(thumbs.get(&silent).is_some());
+    }
+
+    #[test]
+    fn a_menu_from_the_control_bar_opens_above_its_button() {
+        // Room above for the whole menu, and at the smallest window not even that.
+        for height in [720.0, 450.0] {
+            let mut ui = Ui::new();
+            ui.page = Page::Player;
+            ui.toolbar.title.retain(|i| *i != ToolItem::More);
+            ui.toolbar.left.insert(0, ToolItem::More);
+            ui.layout = Layout::player(1280.0, height, true, false, &ui.toolbar);
+            let r = ui.layout.button(Hit::More);
+            let (x, y) = ((r.l + r.r) / 2.0, (r.t + r.b) / 2.0);
+            ui.on_down(x, y);
+            let Some(Action::OpenMenu(hit, mx, my)) = ui.on_up(x, y) else {
+                panic!("the button opens its menu");
+            };
+            let profiles = ["Default".to_owned()];
+            let items = menu::main_menu(&[], &profiles, "Default", &[], menu::Converting::Nothing);
+            ui.open_menu(menu::Kind::Main, items, (mx, my), hit);
+            assert!(ui.over_menu(x, r.t - 8.0), "the menu stands on the button");
+            // The button stays clear, so a second click on it closes the menu.
+            assert_eq!(ui.layout.hit(x, y), Some(Hit::More), "{height}");
+        }
+    }
+
+    /// Lays the player page out as the render loop does: the queue only while it's open.
+    fn relayout(ui: &mut Ui) {
+        let bars = ui.bars_visible(false, false);
+        let mut layout = Layout::player(1280.0, 720.0, bars, false, &ui.toolbar);
+        if ui.queue.open {
+            layout.add_queue(&ui.queue, &QueueData::default());
+        }
+        ui.layout = layout;
+    }
+
+    #[test]
+    fn hide_ui_closes_the_queue() {
+        let mut ui = Ui::new();
+        ui.page = Page::Player;
+        ui.toggle_queue();
+        relayout(&mut ui);
+        let (x, y) = (1100.0, 300.0);
+        assert!(matches!(ui.layout.hit(x, y), Some(Hit::Queue(_))));
+        ui.hide_bars();
+        relayout(&mut ui);
+        assert!(!ui.layout.bars);
+        // Hidden with the bars, it mustn't take clicks unseen.
+        assert_eq!(ui.layout.hit(x, y), Some(Hit::Video));
+    }
+
+    /// A volume drag in progress on the player page, the wedge at (x, y).
+    fn dragging_volume() -> (Ui, f32, f32) {
+        let mut ui = Ui::new();
+        ui.page = Page::Player;
+        relayout(&mut ui);
+        let v = ui.layout.volume;
+        let (x, y) = (v.l + 30.0, (v.t + v.b) / 2.0);
+        assert!(matches!(ui.on_down(x, y), Some(Action::SetVolume(_))));
+        (ui, x, y)
+    }
+
+    #[test]
+    fn a_page_switch_ends_a_volume_drag() {
+        let (mut ui, x, y) = dragging_volume();
+        ui.show(Page::Library);
+        assert!(ui.on_move(x + 20.0, y).is_none());
+        assert!(ui.on_up(x + 20.0, y).is_none());
+    }
+
+    #[test]
+    fn hide_ui_ends_a_volume_drag() {
+        let (mut ui, x, y) = dragging_volume();
+        ui.hide_bars();
+        relayout(&mut ui);
+        assert!(ui.on_move(x + 20.0, y).is_none());
+        assert!(ui.on_up(x + 20.0, y).is_none());
     }
 
     #[test]
