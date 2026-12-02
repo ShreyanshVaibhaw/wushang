@@ -6,9 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32};
 use std::sync::mpsc::{Receiver, channel};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use ff::format::Pixel;
 use ff::format::stream::Disposition;
@@ -33,13 +33,20 @@ impl Target {
     }
 }
 
-/// A conversion running in the background.
+/// A conversion running in the background. Dropping it (quitting mid-conversion) cancels it
+/// and waits a moment for the thread, which removes the unfinished file. A thread stuck on an
+/// input that doesn't answer (a share gone quiet) isn't waited for: the file goes from here,
+/// and the thread is let go, so quitting isn't held up. A conversion already writing out its
+/// finished file is waited for, however long that takes, rather than have the file deleted.
 pub struct Job {
     pub output: PathBuf,
     /// Thousandths done, by the input's timestamps.
     progress: Arc<AtomicU32>,
     cancel: Arc<AtomicBool>,
+    /// `READING`, `FINISHING` or `ABANDONED`: which of the thread and `drop` decides the file.
+    phase: Arc<AtomicU8>,
     done: Receiver<Result<PathBuf, String>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Job {
@@ -48,8 +55,9 @@ impl Job {
         let cancel = Arc::new(AtomicBool::new(false));
         let (send, done) = channel();
         let (input, out) = (input.to_owned(), output.clone());
-        let (p, c) = (progress.clone(), cancel.clone());
-        thread::spawn(move || {
+        let phase = Arc::new(AtomicU8::new(READING));
+        let (p, c, ph) = (progress.clone(), cancel.clone(), phase.clone());
+        let thread = thread::spawn(move || {
             // Media Foundation's encoders are COM objects.
             unsafe {
                 _ = windows::Win32::System::Com::CoInitializeEx(
@@ -57,7 +65,7 @@ impl Job {
                     windows::Win32::System::Com::COINIT_MULTITHREADED,
                 )
             };
-            let result = run(&input, target, &out, &p, &c);
+            let result = run(&input, target, &out, &p, &c, &ph);
             if result.is_err() {
                 _ = std::fs::remove_file(&out);
             }
@@ -67,7 +75,9 @@ impl Job {
             output,
             progress,
             cancel,
+            phase,
             done,
+            thread: Some(thread),
         }
     }
 
@@ -86,6 +96,35 @@ impl Job {
     }
 }
 
+/// How long dropping a job waits for its thread to stop.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A job's phases: reading the input, writing out the finished file, or let go by `drop`
+/// while still reading. The thread and `drop` each claim the step from `READING`, so a file
+/// can't be both finished and deleted.
+const READING: u8 = 0;
+const FINISHING: u8 = 1;
+const ABANDONED: u8 = 2;
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel();
+        let Some(t) = self.thread.take() else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + STOP_WAIT;
+        while !t.is_finished() && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let claim = |to| (self.phase).compare_exchange(READING, to, Relaxed, Relaxed);
+        if !t.is_finished() && claim(ABANDONED).is_ok() {
+            _ = std::fs::remove_file(&self.output);
+        } else {
+            _ = t.join();
+        }
+    }
+}
+
 /// Bits per pixel per frame for H.264: about 5 Mb/s for 1080p30, plenty for a copy to keep.
 const VIDEO_BITS_PER_PIXEL: f64 = 0.08;
 const AUDIO_BIT_RATE: usize = 192_000;
@@ -96,6 +135,7 @@ fn run(
     output: &Path,
     progress: &AtomicU32,
     cancel: &AtomicBool,
+    phase: &AtomicU8,
 ) -> Result<(), String> {
     // ffmpeg-next panics on a path that isn't valid Unicode, so those stop here.
     let Some(output) = output.to_str() else {
@@ -109,6 +149,12 @@ fn run(
         .flags()
         .contains(ff::format::Flags::GLOBAL_HEADER);
     let length = (ictx.duration() as f64 / f64::from(ff::ffi::AV_TIME_BASE)).max(0.0);
+    // Input seconds that land on output 0, the same for the picture and the sound so they keep
+    // in step: the file's start, 1.4 s in FFmpeg's MPEG-TS files and anything in a broadcast.
+    let origin = match unsafe { (*ictx.as_ptr()).start_time } {
+        ff::ffi::AV_NOPTS_VALUE => 0.0,
+        t => t as f64 / f64::from(ff::ffi::AV_TIME_BASE),
+    };
 
     let video_stream = (target == Target::Mp4)
         .then(|| {
@@ -130,6 +176,7 @@ fn run(
         Some(i) => Some(VideoPath::new(
             &ictx.stream(i).unwrap(),
             &mut octx,
+            origin,
             global_header,
         )?),
         None => None,
@@ -143,6 +190,7 @@ fn run(
             &ictx.stream(i).unwrap(),
             &mut octx,
             codec_name,
+            origin,
             global_header,
         )?),
         None => None,
@@ -182,7 +230,7 @@ fn run(
         if let Some(t) = packet.pts().or(packet.dts())
             && length > 0.0
         {
-            let at = t as f64 * f64::from(stream.time_base());
+            let at = t as f64 * f64::from(stream.time_base()) - origin;
             progress.store((at / length * 1000.0).clamp(0.0, 999.0) as u32, Relaxed);
         }
         if let Some(v) = video.as_mut().filter(|v| v.index == index) {
@@ -190,6 +238,13 @@ fn run(
         } else if let Some(a) = audio.as_mut().filter(|a| a.index == index) {
             a.decode(&packet, &mut octx)?;
         }
+    }
+    if cancel.load(Relaxed)
+        || phase
+            .compare_exchange(READING, FINISHING, Relaxed, Relaxed)
+            .is_err()
+    {
+        return Err("cancelled".into());
     }
     if let Some(v) = video.as_mut() {
         v.finish(&mut octx)?;
@@ -240,9 +295,11 @@ fn drain(
 struct VideoPath {
     index: usize,
     in_base: f64,
+    /// Input seconds that land on output 0.
+    origin: f64,
     decoder: decoder::Video,
     encoder: encoder::Video,
-    /// Made from the first frame, whose format the decoder only knows then.
+    /// Made for the frames' size and format, which the decoder only knows once it has them.
     scaler: Option<software::scaling::Context>,
     size: (u32, u32),
     /// The encoder counts in frames.
@@ -256,6 +313,7 @@ impl VideoPath {
     fn new(
         stream: &ff::Stream,
         octx: &mut ff::format::context::Output,
+        origin: f64,
         global_header: bool,
     ) -> Result<VideoPath, String> {
         let decoder = open_decoder(stream)?
@@ -295,6 +353,7 @@ impl VideoPath {
         Ok(VideoPath {
             index: stream.index(),
             in_base: f64::from(stream.time_base()),
+            origin,
             decoder,
             encoder,
             scaler: None,
@@ -319,7 +378,14 @@ impl VideoPath {
     fn encode_ready(&mut self, octx: &mut ff::format::context::Output) -> Result<(), String> {
         let mut decoded = frame::Video::empty();
         while self.decoder.receive_frame(&mut decoded).is_ok() {
-            if self.scaler.is_none() {
+            // Made for the first frame, and again when the picture changes size or pixel format
+            // midway (a broadcast moving to another programme); the encoder keeps its size.
+            let fits = |s: &software::scaling::Context| {
+                let d = s.input();
+                (d.format, d.width, d.height)
+                    == (decoded.format(), decoded.width(), decoded.height())
+            };
+            if !self.scaler.as_ref().is_some_and(fits) {
                 let scaler = software::scaling::Context::get(
                     decoded.format(),
                     decoded.width(),
@@ -339,7 +405,9 @@ impl VideoPath {
                 .run(&decoded, &mut nv12)
                 .map_err(|e| format!("can't convert the picture: {e}"))?;
             // Frame numbers from the timestamps, kept rising for files with uneven frame times.
-            let seconds = decoded.timestamp().unwrap_or(0) as f64 * self.in_base;
+            let seconds = decoded
+                .timestamp()
+                .map_or(0.0, |t| t as f64 * self.in_base - self.origin);
             let mut pts = (seconds / f64::from(self.base)).round() as i64;
             if let Some(last) = self.last_pts
                 && pts <= last
@@ -366,6 +434,9 @@ impl VideoPath {
 
 struct AudioPath {
     index: usize,
+    in_base: f64,
+    /// Input seconds that land on output 0.
+    origin: f64,
     decoder: decoder::Audio,
     encoder: encoder::Audio,
     /// Made from the first frame, whose layout the decoder only knows then.
@@ -377,8 +448,9 @@ struct AudioPath {
     frame_size: usize,
     /// Interleaved 16-bit samples waiting to fill a frame.
     pending: Vec<i16>,
-    /// The next frame's first sample, counted from the start.
-    next: i64,
+    /// The next frame's first sample, counted from output 0; set by the first decoded sound,
+    /// which can come after the picture's start.
+    next: Option<i64>,
     out: usize,
     out_base: ff::Rational,
 }
@@ -388,6 +460,7 @@ impl AudioPath {
         stream: &ff::Stream,
         octx: &mut ff::format::context::Output,
         codec_name: &str,
+        origin: f64,
         global_header: bool,
     ) -> Result<AudioPath, String> {
         let decoder = open_decoder(stream)?
@@ -427,6 +500,8 @@ impl AudioPath {
         };
         Ok(AudioPath {
             index: stream.index(),
+            in_base: f64::from(stream.time_base()),
+            origin,
             decoder,
             encoder,
             resampler: None,
@@ -435,7 +510,7 @@ impl AudioPath {
             channels,
             frame_size,
             pending: Vec::new(),
-            next: 0,
+            next: None,
             out,
             out_base: ff::Rational(1, 1),
         })
@@ -453,11 +528,27 @@ impl AudioPath {
     fn encode_ready(&mut self, octx: &mut ff::format::context::Output) -> Result<(), String> {
         let mut decoded = frame::Audio::empty();
         while self.decoder.receive_frame(&mut decoded).is_ok() {
-            if self.resampler.is_none() {
+            // Plain PCM (a WAV) decodes with no channel layout, which swresample refuses.
+            let layout = crate::audio::label_layout(&mut decoded);
+            let (format, rate) = (decoded.format(), decoded.rate());
+            if self.next.is_none() {
+                let seconds = decoded
+                    .timestamp()
+                    .map_or(0.0, |t| t as f64 * self.in_base - self.origin);
+                self.next = Some((seconds * f64::from(self.rate)).round() as i64);
+            }
+            // Made for the first frame, and again when the sound's shape changes midway (a
+            // broadcast moving to another programme), after the old one's last samples.
+            let fits = |r: &software::resampling::Context| {
+                let d = r.input();
+                (d.format, d.channel_layout, d.rate) == (format, layout, rate)
+            };
+            if !self.resampler.as_ref().is_some_and(fits) {
+                self.flush_resampler()?;
                 let resampler = software::resampling::Context::get(
-                    decoded.format(),
-                    decoded.channel_layout(),
-                    decoded.rate(),
+                    format,
+                    layout,
+                    rate,
                     ff::format::Sample::I16(ff::format::sample::Type::Packed),
                     self.layout,
                     self.rate,
@@ -465,24 +556,61 @@ impl AudioPath {
                 .map_err(|e| format!("can't convert the sound: {e}"))?;
                 self.resampler = Some(resampler);
             }
-            let mut converted = frame::Audio::empty();
+            // Given an empty frame, ffmpeg-next's run() makes room for the input's sample count
+            // only, and upsampling's extra samples would pile up inside swresample: size it for
+            // the converted count, plus slack for swresample's delay.
+            let room = decoded.samples() * self.rate as usize / rate.max(1) as usize + 64;
+            let mut converted = frame::Audio::new(
+                ff::format::Sample::I16(ff::format::sample::Type::Packed),
+                room,
+                self.layout,
+            );
             self.resampler
                 .as_mut()
                 .unwrap()
                 .run(&decoded, &mut converted)
                 .map_err(|e| format!("can't convert the sound: {e}"))?;
-            let n = converted.samples() * self.channels;
-            let bytes = &converted.data(0)[..n * 2];
-            self.pending.extend(
-                bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| i16::from_ne_bytes(*b)),
-            );
+            self.queue(&converted);
             self.send_full_frames(octx, false)?;
         }
         Ok(())
+    }
+
+    /// Adds converted packed i16 samples to those waiting for a whole encoder frame.
+    fn queue(&mut self, converted: &frame::Audio) {
+        let n = converted.samples() * self.channels;
+        if n == 0 {
+            return;
+        }
+        let bytes = &converted.data(0)[..n * 2];
+        self.pending.extend(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_ne_bytes(*b)),
+        );
+    }
+
+    /// Takes the samples the resampler still holds (its filter's delay) and lets it go.
+    fn flush_resampler(&mut self) -> Result<(), String> {
+        let Some(mut resampler) = self.resampler.take() else {
+            return Ok(());
+        };
+        loop {
+            let mut out = frame::Audio::new(
+                ff::format::Sample::I16(ff::format::sample::Type::Packed),
+                4096,
+                self.layout,
+            );
+            resampler
+                .flush(&mut out)
+                .map_err(|e| format!("can't convert the sound: {e}"))?;
+            if out.samples() == 0 {
+                return Ok(());
+            }
+            self.queue(&out);
+        }
     }
 
     /// Hands the encoder every whole frame pending; at the end, the rest padded with silence.
@@ -503,7 +631,8 @@ impl AudioPath {
                 self.layout,
             );
             f.set_rate(self.rate);
-            f.set_pts(Some(self.next));
+            let next = self.next.unwrap_or(0);
+            f.set_pts(Some(next));
             for (dst, src) in f.data_mut(0)[..whole * 2]
                 .as_chunks_mut::<2>()
                 .0
@@ -512,7 +641,7 @@ impl AudioPath {
             {
                 *dst = src.to_ne_bytes();
             }
-            self.next += self.frame_size as i64;
+            self.next = Some(next + self.frame_size as i64);
             self.encoder
                 .send_frame(&f)
                 .map_err(|e| format!("the audio encoder failed: {e}"))?;
@@ -525,6 +654,7 @@ impl AudioPath {
     fn finish(&mut self, octx: &mut ff::format::context::Output) -> Result<(), String> {
         _ = self.decoder.send_eof();
         self.encode_ready(octx)?;
+        self.flush_resampler()?;
         self.send_full_frames(octx, true)?;
         _ = self.encoder.send_eof();
         let base = ff::Rational(1, self.rate as i32);
@@ -538,12 +668,17 @@ mod tests {
 
     fn convert(target: Target) -> PathBuf {
         let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/test_h264.mp4");
+        convert_file(&clip, target)
+    }
+
+    fn convert_file(clip: &Path, target: Target) -> PathBuf {
+        let stem = clip.file_stem().unwrap().to_string_lossy();
         let out = std::env::temp_dir().join(format!(
-            "wushang-convert-{}.{}",
+            "wushang-convert-{stem}-{}.{}",
             std::process::id(),
             target.extension()
         ));
-        let job = Job::start(&clip, target, out.clone());
+        let job = Job::start(clip, target, out.clone());
         let result = loop {
             if let Some(r) = job.finished() {
                 break r;
@@ -553,6 +688,281 @@ mod tests {
         assert_eq!(result, Ok(out.clone()));
         assert_eq!(job.progress(), 1.0);
         out
+    }
+
+    /// Seconds of sound in `file`, counted from its decoded samples rather than the header.
+    fn sound_seconds(file: &Path) -> f64 {
+        let mut input = ff::format::input(file).unwrap();
+        let stream = input.streams().best(ff::media::Type::Audio).unwrap();
+        let index = stream.index();
+        let context = codec::Context::from_parameters(stream.parameters()).unwrap();
+        let mut decoder = context.decoder().audio().unwrap();
+        let (mut samples, mut rate) = (0usize, 0u32);
+        let mut frame = frame::Audio::empty();
+        let mut take = |d: &mut ff::decoder::Audio| {
+            while d.receive_frame(&mut frame).is_ok() {
+                samples += frame.samples();
+                rate = frame.rate();
+            }
+        };
+        for (s, packet) in input.packets() {
+            if s.index() == index {
+                _ = decoder.send_packet(&packet);
+                take(&mut decoder);
+            }
+        }
+        _ = decoder.send_eof();
+        take(&mut decoder);
+        samples as f64 / f64::from(rate)
+    }
+
+    /// A plain 16-bit WAV, which decodes with no channel layout, at a rate the encoder doesn't
+    /// take: the sound has to be resampled up, and all of it has to come through.
+    #[test]
+    fn converts_a_plain_wav_at_a_low_rate() {
+        let (rate, seconds) = (22_050u32, 3u32);
+        let n = rate * seconds;
+        let mut wav = Vec::new();
+        let data = n * 2;
+        for part in [
+            &b"RIFF"[..],
+            &(36 + data).to_le_bytes(),
+            b"WAVEfmt ",
+            &16u32.to_le_bytes(),
+            &1u16.to_le_bytes(),
+            &1u16.to_le_bytes(),
+            &rate.to_le_bytes(),
+            &(rate * 2).to_le_bytes(),
+            &2u16.to_le_bytes(),
+            &16u16.to_le_bytes(),
+            b"data",
+            &data.to_le_bytes(),
+        ] {
+            wav.extend_from_slice(part);
+        }
+        for i in 0..n {
+            let t = f64::from(i) / f64::from(rate);
+            let v = ((t * 440.0 * std::f64::consts::TAU).sin() * 8000.0) as i16;
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        let clip = std::env::temp_dir().join(format!("wushang-tone-{}.wav", std::process::id()));
+        std::fs::write(&clip, wav).unwrap();
+        let mp3 = convert_file(&clip, Target::Mp3);
+        let got = sound_seconds(&mp3);
+        // An encoder's padding adds a frame or two at most.
+        assert!((3.0..3.2).contains(&got), "{got} s of sound");
+        std::fs::remove_file(&mp3).unwrap();
+        std::fs::remove_file(&clip).unwrap();
+    }
+
+    /// The first time in each of `file`'s streams, in seconds.
+    fn first_times(file: &Path) -> Vec<f64> {
+        let mut input = ff::format::input(file).unwrap();
+        let mut first = vec![None; input.streams().count()];
+        for (stream, packet) in input.packets() {
+            let slot = &mut first[stream.index()];
+            if slot.is_none() {
+                *slot = packet
+                    .pts()
+                    .map(|t| t as f64 * f64::from(stream.time_base()));
+            }
+        }
+        first.into_iter().map(Option::unwrap).collect()
+    }
+
+    /// The test clip copied into MPEG-TS starting at 1.4 s, as broadcasts and FFmpeg's own TS
+    /// files do, with the sound a second later than the picture, as some MKVs have it.
+    fn late_sound_ts() -> PathBuf {
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/test_h264.mp4");
+        let ts = std::env::temp_dir().join(format!("wushang-late-{}.ts", std::process::id()));
+        let mut input = ff::format::input(&clip).unwrap();
+        let mut output = ff::format::output_as(&ts, "mpegts").unwrap();
+        let mut bases = Vec::new();
+        for stream in input.streams() {
+            let mut out = output.add_stream(encoder::find(codec::Id::None)).unwrap();
+            out.set_parameters(stream.parameters());
+            unsafe { (*out.parameters().as_mut_ptr()).codec_tag = 0 };
+            bases.push(stream.time_base());
+        }
+        output.write_header().unwrap();
+        for (stream, mut packet) in input.packets() {
+            let i = stream.index();
+            let late = if stream.parameters().medium() == Type::Audio {
+                2.4
+            } else {
+                1.4
+            };
+            let late = (late / f64::from(bases[i])).round() as i64;
+            packet.set_pts(packet.pts().map(|t| t + late));
+            packet.set_dts(packet.dts().map(|t| t + late));
+            packet.rescale_ts(bases[i], output.stream(i).unwrap().time_base());
+            packet.set_position(-1);
+            packet.write_interleaved(&mut output).unwrap();
+        }
+        output.write_trailer().unwrap();
+        ts
+    }
+
+    /// An H.264 MPEG-TS whose picture changes dimensions a second in, as a broadcast's does
+    /// when it moves to another programme.
+    fn changing_picture_ts() -> PathBuf {
+        unsafe {
+            _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            );
+        }
+        let ts = std::env::temp_dir().join(format!("wushang-reshaped-{}.ts", std::process::id()));
+        let mut output = ff::format::output_as(&ts, "mpegts").unwrap();
+        let codec = encoder::find_by_name("h264_mf").unwrap();
+        let base = ff::Rational(1, 25);
+        let open = |(w, h): (u32, u32)| {
+            let mut enc = codec::Context::new_with_codec(codec)
+                .encoder()
+                .video()
+                .unwrap();
+            enc.set_width(w);
+            enc.set_height(h);
+            enc.set_format(Pixel::NV12);
+            enc.set_time_base(base);
+            enc.set_frame_rate(Some(base.invert()));
+            enc.set_bit_rate(500_000);
+            enc.open_as(codec).unwrap()
+        };
+        let shapes = [(320, 240), (176, 144)];
+        let mut ost = output.add_stream(codec).unwrap();
+        ost.set_parameters(open(shapes[0]));
+        output.write_header().unwrap();
+        let out_base = output.stream(0).unwrap().time_base();
+        let mut pts = 0;
+        for (w, h) in shapes {
+            let mut enc = open((w, h));
+            let mut write = |enc: &mut encoder::Video| {
+                let mut packet = ff::Packet::empty();
+                while enc.receive_packet(&mut packet).is_ok() {
+                    packet.set_stream(0);
+                    packet.rescale_ts(base, out_base);
+                    packet.write_interleaved(&mut output).unwrap();
+                }
+            };
+            for _ in 0..25 {
+                let mut picture = frame::Video::new(Pixel::NV12, w, h);
+                for plane in 0..picture.planes() {
+                    picture.data_mut(plane).fill(128);
+                }
+                picture.set_pts(Some(pts));
+                pts += 1;
+                enc.send_frame(&picture).unwrap();
+                write(&mut enc);
+            }
+            enc.send_eof().unwrap();
+            write(&mut enc);
+        }
+        output.write_trailer().unwrap();
+        ts
+    }
+
+    #[test]
+    fn converts_a_picture_that_changes_shape_midway() {
+        let ts = changing_picture_ts();
+        let mp4 = convert_file(&ts, Target::Mp4);
+        let input = ff::format::input(&mp4).unwrap();
+        let seconds = input.duration() as f64 / f64::from(ff::ffi::AV_TIME_BASE);
+        assert!((1.8..2.2).contains(&seconds), "{seconds} s of picture");
+        drop(input);
+        std::fs::remove_file(&mp4).unwrap();
+        std::fs::remove_file(&ts).unwrap();
+    }
+
+    /// Quitting mid-conversion drops the job, which mustn't leave a half-written file behind.
+    #[test]
+    fn dropping_a_job_leaves_no_file() {
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/test_60s.mp4");
+        let out = std::env::temp_dir().join(format!("wushang-dropped-{}.mp4", std::process::id()));
+        let job = Job::start(&clip, Target::Mp4, out.clone());
+        while job.progress() == 0.0 {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(job);
+        assert!(!out.exists(), "{} was left behind", out.display());
+    }
+
+    /// Dropping a job whose thread stays stuck in `READING` returns after `STOP_WAIT`, claims
+    /// `ABANDONED`, and removes its unfinished file rather than holding up quitting.
+    #[test]
+    fn dropping_a_stuck_job_returns_and_removes_its_file() {
+        let out = std::env::temp_dir().join(format!("wushang-stuck-{}.mp4", std::process::id()));
+        std::fs::write(&out, b"unfinished").unwrap();
+        let (unblock, wait) = channel::<()>();
+        let (send, done) = channel();
+        let phase = Arc::new(AtomicU8::new(READING));
+        let thread = thread::spawn(move || {
+            _ = wait.recv();
+            _ = send.send(Err("cancelled".into()));
+        });
+        let job = Job {
+            output: out.clone(),
+            progress: Arc::new(AtomicU32::new(100)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            phase: phase.clone(),
+            done,
+            thread: Some(thread),
+        };
+        let dropping = std::time::Instant::now();
+        drop(job);
+        let took = dropping.elapsed();
+        _ = unblock.send(());
+        assert!(took >= STOP_WAIT, "dropped in {took:?}: didn't wait");
+        assert!(took < STOP_WAIT + std::time::Duration::from_secs(3));
+        assert_eq!(phase.load(Relaxed), ABANDONED);
+        assert!(!out.exists(), "the unfinished file stayed");
+    }
+
+    /// A job already writing out its finished file (a faststart MP4 rewrites it whole, which
+    /// can outlast the drop's wait) is waited for, and its file kept.
+    #[test]
+    fn dropping_a_finishing_job_keeps_its_file() {
+        let out =
+            std::env::temp_dir().join(format!("wushang-finishing-{}.mp4", std::process::id()));
+        std::fs::write(&out, b"finished").unwrap();
+        let (send, done) = channel();
+        let phase = Arc::new(AtomicU8::new(FINISHING));
+        let thread = thread::spawn(move || {
+            thread::sleep(STOP_WAIT + std::time::Duration::from_secs(1));
+            _ = send.send(Err(String::new()));
+        });
+        drop(Job {
+            output: out.clone(),
+            progress: Arc::new(AtomicU32::new(999)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            phase,
+            done,
+            thread: Some(thread),
+        });
+        assert!(out.exists(), "a finished file was deleted");
+        std::fs::remove_file(out).unwrap();
+    }
+
+    /// The picture and the sound keep their places against each other, and the copy starts at 0.
+    #[test]
+    fn keeps_the_sound_in_step_with_the_picture() {
+        let ts = late_sound_ts();
+        let before = first_times(&ts);
+        assert!(before[0] > 1.0, "the TS starts at {:.2} s", before[0]);
+        let mp4 = convert_file(&ts, Target::Mp4);
+        let after = first_times(&mp4);
+        assert!(
+            after[0].abs() < 0.1,
+            "the picture starts at {:.3} s",
+            after[0]
+        );
+        let gap = after[1] - after[0];
+        assert!(
+            (gap - 1.0).abs() < 0.1,
+            "the sound starts {gap:.3} s after the picture"
+        );
+        std::fs::remove_file(&mp4).unwrap();
+        std::fs::remove_file(&ts).unwrap();
     }
 
     #[test]
@@ -575,6 +985,9 @@ mod tests {
             .map(|s| s.parameters().id().name())
             .collect();
         assert_eq!(names, ["mp3"]);
+        // Five seconds and more of the six-second clip's sound came through.
+        let seconds = input.duration() as f64 / f64::from(ff::ffi::AV_TIME_BASE);
+        assert!((5.5..6.5).contains(&seconds), "{seconds} s");
         drop(input);
         std::fs::remove_file(&mp3).unwrap();
     }
