@@ -7,7 +7,7 @@ use std::ffi::CStr;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 
 use ff::ffi;
 use ff::format::stream::Disposition;
@@ -16,7 +16,8 @@ use ffmpeg_next as ff;
 
 /// Frames decoded after the seek before settling for the last one, about 2 s at 30 fps.
 const MAX_FRAMES: u32 = 60;
-/// Video packets read without reaching the target before giving up on the stream.
+/// Packets read, of any stream, without reaching the target before giving up on the video. Every
+/// packet counts: a DVB radio recording names a video stream that never sends one.
 const MAX_PACKETS: u32 = 600;
 /// The still comes from 10% into the video, but never later than this.
 const LATEST_SECS: f64 = 30.0;
@@ -94,14 +95,22 @@ pub fn probe(path: &Path) -> Option<MediaInfo> {
 /// Video: a frame at 10% of the duration, but no later than 30 s (seek to the keyframe before, then decode until the first frame at/after the target or give up after ~60 frames and use the last one); fall back to the first frame if seeking fails.
 /// Audio: the embedded cover picture (attached_pic stream, decoded with the mjpeg decoder) if any, else None.
 /// Software decoding only (never touch the GPU), thread_count 2. Must not panic on corrupt input; return None.
+#[cfg(test)]
 pub fn render(path: &Path, width: u32, height: u32) -> Option<Thumbnail> {
-    if width == 0 || height == 0 {
-        return None;
-    }
+    thumbnail(path, width, height).flatten()
+}
+
+/// `path`'s picture for the library, as `render` makes it: None when the file can't be opened
+/// at all (a drive asleep, a share away), to be asked for again later; Some(None) when it opens
+/// but has no picture to show, which is how it stays.
+fn thumbnail(path: &Path, width: u32, height: u32) -> Option<Option<Thumbnail>> {
     let mut input = open(path)?;
+    if width == 0 || height == 0 {
+        return Some(None);
+    }
     // A video whose stream cannot be decoded still gets its cover art, if it carries one.
-    let frame = video_frame(&mut input, path).or_else(|| cover_frame(&input))?;
-    scale_cover(frame, width, height)
+    let frame = video_frame(&mut input, path).or_else(|| cover_frame(&input));
+    Some(frame.and_then(|f| scale_cover(f, width, height)))
 }
 
 /// `skim` trades quality nobody sees at thumbnail size for speed: no deblocking, and no decoding
@@ -156,9 +165,10 @@ fn decode_until(input: &mut ff::format::context::Input, target: f64) -> Option<f
     let mut eof = false;
     while !eof && packets < MAX_PACKETS {
         let mut packet = ff::Packet::empty();
-        match packet.read(input) {
+        let read = packet.read(input);
+        packets += 1;
+        match read {
             Ok(()) if packet.stream() == index => {
-                packets += 1;
                 // A corrupt packet only costs its own frame.
                 _ = decoder.send_packet(&packet);
             }
@@ -285,7 +295,9 @@ fn scale_cover(mut frame: ff::frame::Video, width: u32, height: u32) -> Option<T
     })
 }
 
-/// A newest-first job stack served by worker threads.
+/// A newest-first job stack served by worker threads, so what the user is looking at now wins
+/// over items scrolled past. Duplicate requests for a path already queued, running or done are
+/// ignored, unless it was done and gave nothing.
 struct Queue<T> {
     state: Mutex<State<T>>,
     wake: Condvar,
@@ -293,7 +305,9 @@ struct Queue<T> {
 
 struct State<T> {
     stack: Vec<PathBuf>,
-    /// Every path ever requested, so duplicates are ignored whether queued, running or done.
+    /// The paths requested, so duplicates are ignored whether queued, running or done. A path
+    /// whose job gave nothing leaves it, so asking again tries again: its drive may have been
+    /// asleep or unplugged.
     seen: HashSet<PathBuf>,
     ready: Vec<(PathBuf, Option<T>)>,
     quit: bool,
@@ -301,7 +315,6 @@ struct State<T> {
 
 struct Workers<T> {
     queue: Arc<Queue<T>>,
-    threads: Vec<JoinHandle<()>>,
 }
 
 impl<T: Send + 'static> Workers<T> {
@@ -316,31 +329,33 @@ impl<T: Send + 'static> Workers<T> {
             wake: Condvar::new(),
         });
         let job = Arc::new(job);
-        let threads = (0..count.max(1))
-            .map(|_| {
-                let (queue, job) = (queue.clone(), job.clone());
-                thread::spawn(move || {
-                    loop {
-                        let path = {
-                            let s = queue.state.lock().unwrap();
-                            let mut s = queue
-                                .wake
-                                .wait_while(s, |s| s.stack.is_empty() && !s.quit)
-                                .unwrap();
-                            if s.quit {
-                                return;
-                            }
-                            s.stack.pop().unwrap()
-                        };
-                        // A panic inside ffmpeg-next on some odd file must not kill the worker.
-                        let result =
-                            panic::catch_unwind(AssertUnwindSafe(|| job(&path))).unwrap_or(None);
-                        queue.state.lock().unwrap().ready.push((path, result));
+        for _ in 0..count.max(1) {
+            let (queue, job) = (queue.clone(), job.clone());
+            thread::spawn(move || {
+                loop {
+                    let path = {
+                        let s = queue.state.lock().unwrap();
+                        let mut s = queue
+                            .wake
+                            .wait_while(s, |s| s.stack.is_empty() && !s.quit)
+                            .unwrap();
+                        if s.quit {
+                            return;
+                        }
+                        s.stack.pop().unwrap()
+                    };
+                    // A panic inside ffmpeg-next on some odd file must not kill the worker.
+                    let result =
+                        panic::catch_unwind(AssertUnwindSafe(|| job(&path))).unwrap_or(None);
+                    let mut s = queue.state.lock().unwrap();
+                    if result.is_none() {
+                        s.seen.remove(&path);
                     }
-                })
-            })
-            .collect();
-        Workers { queue, threads }
+                    s.ready.push((path, result));
+                }
+            });
+        }
+        Workers { queue }
     }
 
     /// Queues the paths not seen before; the last one is served first.
@@ -357,20 +372,25 @@ impl<T: Send + 'static> Workers<T> {
     fn take_ready(&self) -> Vec<(PathBuf, Option<T>)> {
         std::mem::take(&mut self.queue.state.lock().unwrap().ready)
     }
-}
 
-impl<T> Drop for Workers<T> {
-    /// Waits only for the items in flight; queued ones are dropped.
-    fn drop(&mut self) {
-        self.queue.state.lock().unwrap().quit = true;
-        self.queue.wake.notify_all();
-        for t in self.threads.drain(..) {
-            _ = t.join();
-        }
+    /// Lets `path` be requested again, though it was done or is queued or running.
+    fn forget(&self, path: &Path) {
+        self.queue.state.lock().unwrap().seen.remove(path);
     }
 }
 
-/// Background workers. Requests are served newest first (a stack), so what the user is looking at now wins over items scrolled past. Duplicate requests for a path already queued, running or done are ignored.
+impl<T> Drop for Workers<T> {
+    /// Drops the queued items and lets the threads go without waiting for them: an item in
+    /// flight can be stuck for a network timeout on a share that doesn't answer, and quitting
+    /// (or logging out) must not wait for it. Each thread ends once its item is done.
+    fn drop(&mut self) {
+        let mut s = self.queue.state.lock().unwrap();
+        s.quit = true;
+        s.stack.clear();
+        self.queue.wake.notify_all();
+    }
+}
+
 /// A still from `secs` into a video, for the seek bar's preview: the keyframe at or before it,
 /// `width` pixels wide in the shape the video shows at. Only keyframes are decoded, in software,
 /// so it takes a fraction of a second even for 4K.
@@ -466,20 +486,28 @@ impl Drop for SeekPreviewer {
     }
 }
 
-pub struct Thumbnailer(Workers<Thumbnail>);
+pub struct Thumbnailer(Workers<Option<Thumbnail>>);
 
 impl Thumbnailer {
     pub fn new(workers: usize, width: u32, height: u32) -> Self {
-        Thumbnailer(Workers::new(workers, move |p| render(p, width, height)))
+        Thumbnailer(Workers::new(workers, move |p| thumbnail(p, width, height)))
     }
 
     pub fn request(&self, path: &Path) {
         self.0.push([path.to_path_buf()]);
     }
 
-    /// Finished results since the last call (None = no picture for that path, so the UI stops asking).
-    pub fn take_ready(&self) -> Vec<(PathBuf, Option<Thumbnail>)> {
+    /// Finished results since the last call: Some(picture), Some(None) for a file with no
+    /// picture (the UI stops asking), or None for one that couldn't be read, which is rendered
+    /// again if requested again.
+    pub fn take_ready(&self) -> Vec<(PathBuf, Option<Option<Thumbnail>>)> {
         self.0.take_ready()
+    }
+
+    /// Renders `path` again the next time it is requested, for a cache that dropped its still:
+    /// the file may have been replaced since.
+    pub fn forget(&self, path: &Path) {
+        self.0.forget(path);
     }
 }
 
@@ -656,6 +684,12 @@ mod tests {
             &t.bgra[..4]
         );
         assert!(render(&wav("plain.wav", &[], None), 64, 64).is_none());
+        // That is no picture, which stays; a file that can't be read is asked for again.
+        assert!(matches!(
+            thumbnail(&wav("plain.wav", &[], None), 64, 64),
+            Some(None)
+        ));
+        assert!(thumbnail(Path::new(r"C:\nonexistent\asleep\film.mkv"), 64, 64).is_none());
     }
 
     fn wait_for<T>(take: impl Fn() -> Vec<T>, n: usize) -> Vec<T> {
@@ -676,14 +710,126 @@ mod tests {
         thumbs.request(&testdata(CLIPS[0]));
         let got = wait_for(|| thumbs.take_ready(), 3);
         assert_eq!(got.len(), 3);
-        assert!(
-            got.iter()
-                .all(|(_, t)| t.as_ref().is_some_and(|t| t.width == 160))
-        );
+        assert!(got.iter().all(|(_, t)| {
+            t.as_ref()
+                .is_some_and(|t| t.as_ref().is_some_and(|t| t.width == 160))
+        }));
         // Paths already done are ignored too.
         thumbs.request(&testdata(CLIPS[1]));
         std::thread::sleep(Duration::from_millis(300));
         assert!(thumbs.take_ready().is_empty());
+    }
+
+    /// A DVB radio recording: an MPEG-TS whose programme names a video stream that never sends
+    /// a packet, beside `packets` MP2 frames of silence (72 s for 3000).
+    fn radio_ts(name: &str, packets: i64) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("wushang-thumbs-{name}"));
+        let mut out = ff::format::output_as(&path, "mpegts").unwrap();
+        for (kind, id) in [
+            (Type::Video, ff::codec::Id::MPEG2VIDEO),
+            (Type::Audio, ff::codec::Id::MP2),
+        ] {
+            let mut stream = out
+                .add_stream(ff::encoder::find(ff::codec::Id::None))
+                .unwrap();
+            unsafe {
+                let par = (*stream.as_mut_ptr()).codecpar;
+                (*par).codec_type = kind.into();
+                (*par).codec_id = id.into();
+                if kind == Type::Video {
+                    ((*par).width, (*par).height) = (720, 576);
+                } else {
+                    (*par).sample_rate = 48000;
+                    ffi::av_channel_layout_default(&mut (*par).ch_layout, 2);
+                }
+            }
+        }
+        out.write_header().unwrap();
+        // MPEG-1 Layer II, 192 kb/s, 48 kHz, stereo: 576 bytes a frame, all bands silent.
+        let mut frame = vec![0u8; 576];
+        frame[..4].copy_from_slice(&[0xff, 0xfd, 0xa4, 0x00]);
+        let time_base = f64::from(out.stream(1).unwrap().time_base());
+        for i in 0..packets {
+            let mut packet = ff::Packet::copy(&frame);
+            let ts = (i as f64 * 1152.0 / 48000.0 / time_base) as i64;
+            packet.set_stream(1);
+            packet.set_pts(Some(ts));
+            packet.set_dts(Some(ts));
+            packet.write_interleaved(&mut out).unwrap();
+        }
+        out.write_trailer().unwrap();
+        path
+    }
+
+    /// Looking for a video frame stops after `MAX_PACKETS` of any stream, so a file whose video
+    /// stream sends no packets isn't read to its end.
+    #[test]
+    fn a_video_stream_without_packets_is_not_read_to_the_end() {
+        ff::init().unwrap();
+        let path = radio_ts("radio.ts", 3000);
+        let size = std::fs::metadata(&path).unwrap().len() as i64;
+        let mut input = open(&path).unwrap();
+        // Back to the start, dropping what opening read ahead.
+        input.seek(0, ..1).unwrap();
+        assert!(decode_until(&mut input, f64::INFINITY).is_none());
+        // avio_tell, an inline function the bindings leave out (SEEK_CUR = 1).
+        let read = unsafe { ffi::avio_seek((*input.as_ptr()).pb, 0, 1) };
+        assert!(read < size / 2, "read {read} of {size} bytes");
+        assert!(render(&path, 160, 90).is_none());
+    }
+
+    /// A file that couldn't be read (its drive asleep, say) gets its still when asked again.
+    #[test]
+    fn a_failed_thumbnail_is_tried_again() {
+        let path = std::env::temp_dir().join("wushang-thumbs-later.mp4");
+        _ = std::fs::remove_file(&path);
+        let thumbs = Thumbnailer::new(1, 160, 90);
+        thumbs.request(&path);
+        let got = wait_for(|| thumbs.take_ready(), 1);
+        assert!(got.len() == 1 && got[0].1.is_none());
+
+        std::fs::copy(testdata(CLIPS[0]), &path).unwrap();
+        thumbs.request(&path);
+        let got = wait_for(|| thumbs.take_ready(), 1);
+        assert!(
+            got.len() == 1
+                && got[0]
+                    .1
+                    .as_ref()
+                    .is_some_and(|t| t.as_ref().is_some_and(|t| t.width == 160))
+        );
+        _ = std::fs::remove_file(&path);
+    }
+
+    /// Dropping the workers doesn't wait for a job stuck on a share that doesn't answer, and
+    /// the thread takes no new job once that one ends.
+    #[test]
+    fn dropping_workers_leaves_a_stuck_job_behind() {
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let stuck = Mutex::new(stuck);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let log = ran.clone();
+        let workers = Workers::new(1, move |p: &Path| {
+            log.lock().unwrap().push(p.to_owned());
+            if p == Path::new("/stuck") {
+                _ = stuck.lock().unwrap().recv();
+            }
+            Some(())
+        });
+        // The last path pushed is served first.
+        workers.push([PathBuf::from("/next"), PathBuf::from("/stuck")]);
+        _ = wait_for(|| ran.lock().unwrap().drain(..).collect(), 1);
+        // Lets the job go in 2 s, in case dropping waits for it.
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(2));
+            _ = release.send(());
+        });
+        let started = Instant::now();
+        drop(workers);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        thread::sleep(Duration::from_millis(2300));
+        assert!(ran.lock().unwrap().is_empty(), "a job ran after the drop");
     }
 
     #[test]

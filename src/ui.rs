@@ -17,8 +17,9 @@ mod tabs;
 pub mod theme;
 pub mod toolbar;
 
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub use browse::Browse;
@@ -1312,6 +1313,117 @@ fn text_format(
     }
 }
 
+/// How many thumbnails the painter keeps: a few screens of the library, at 360 KB a video.
+const THUMB_CACHE: usize = 256;
+/// How long a file that couldn't be read waits before it is asked for again: a drive asleep
+/// wakes, and a share comes back.
+const THUMB_RETRY: Duration = Duration::from_secs(30);
+
+/// Thumbnails by file (None for a file with no picture), the ones drawn most lately and at most
+/// `THUMB_CACHE` of them. A file that dropped out is asked for again when it next shows. What
+/// the latest paint drew is never dropped: with more on screen than that, the cache grows
+/// rather than drop a picture it would ask for again at once.
+struct Thumbs<B = ID2D1Bitmap> {
+    map: HashMap<PathBuf, Thumb<B>>,
+    /// Counts lookups and insertions, the cache's clock.
+    clock: Cell<u64>,
+    /// The clock when the latest paint began.
+    painted: Cell<u64>,
+}
+
+impl<B> Default for Thumbs<B> {
+    fn default() -> Self {
+        Thumbs {
+            map: HashMap::new(),
+            clock: Cell::new(0),
+            painted: Cell::new(0),
+        }
+    }
+}
+
+struct Thumb<B> {
+    bitmap: Option<B>,
+    /// The lookup that last drew it.
+    used: Cell<u64>,
+    /// For a file that couldn't be read, when that was.
+    unreadable: Option<Instant>,
+}
+
+impl<B> Thumbs<B> {
+    /// `path`'s entry, None when the cache has none, or has only a failure old enough to ask
+    /// again; looking it up to draw it keeps it.
+    fn get(&self, path: &Path) -> Option<&Option<B>> {
+        let t = self.map.get(path)?;
+        if t.unreadable.is_some_and(|at| at.elapsed() > THUMB_RETRY) {
+            return None;
+        }
+        t.used.set(self.tick());
+        Some(&t.bitmap)
+    }
+
+    /// `path`'s picture, or None for no picture; `readable` false when the file couldn't be
+    /// read, which is asked for again later.
+    fn insert(&mut self, path: PathBuf, bitmap: Option<B>, readable: bool) {
+        let thumb = Thumb {
+            bitmap,
+            used: Cell::new(self.tick()),
+            unreadable: (!readable).then(Instant::now),
+        };
+        self.map.insert(path, thumb);
+        let painted = self.painted.get();
+        while self.map.len() > THUMB_CACHE {
+            let oldest = (self.map.iter())
+                .filter(|(_, t)| t.used.get() <= painted)
+                .min_by_key(|(_, t)| t.used.get())
+                .map(|(path, _)| path.clone());
+            let Some(path) = oldest else {
+                break;
+            };
+            self.map.remove(&path);
+        }
+    }
+
+    /// A paint begins: what it looks up is on screen.
+    fn new_paint(&self) {
+        self.painted.set(self.clock.get());
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn tick(&self) -> u64 {
+        self.clock.set(self.clock.get() + 1);
+        self.clock.get()
+    }
+}
+
+/// Turns opaque BGRA pixels (`width * 4` bytes per row) into a Direct2D bitmap.
+fn bgra_bitmap(
+    ctx: &ID2D1DeviceContext5,
+    (width, height, bgra): (u32, u32, &[u8]),
+) -> Option<ID2D1Bitmap> {
+    unsafe {
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let rt: &ID2D1RenderTarget = ctx;
+        rt.CreateBitmap(
+            D2D_SIZE_U { width, height },
+            Some(bgra.as_ptr().cast()),
+            width * 4,
+            &props,
+        )
+        .ok()
+    }
+}
+
 /// Device-bound drawing resources, created once per Direct2D context.
 pub struct Painter {
     factory: ID2D1Factory1,
@@ -1349,8 +1461,7 @@ pub struct Painter {
     tools_on: HashMap<ToolItem, Svg>,
     /// The seconds on the skip items.
     skip_text: IDWriteTextFormat,
-    /// Thumbnails by file; None means the file has no picture.
-    thumbs: HashMap<PathBuf, Option<ID2D1Bitmap>>,
+    thumbs: Thumbs,
     /// The still for the seek bar's preview, from the file playing.
     seek_still: Option<ID2D1Bitmap>,
     /// Visible files without a thumbnail yet, collected while painting.
@@ -1429,7 +1540,7 @@ impl Painter {
             picture: None,
             factory,
             dwrite,
-            thumbs: HashMap::new(),
+            thumbs: Thumbs::default(),
             seek_still: None,
             wanted: Vec::new(),
             bar_wanted: Default::default(),
@@ -1463,54 +1574,22 @@ impl Painter {
         }
     }
 
-    /// Takes a finished thumbnail. BGRA rows, `width * 4` bytes each.
+    /// `path`'s thumbnail: its picture (BGRA rows, `width * 4` bytes each), or None for no
+    /// picture; `readable` false when the file couldn't be read, to ask again later.
     pub fn add_thumbnail(
         &mut self,
         ctx: &ID2D1DeviceContext5,
         path: PathBuf,
         picture: Option<(u32, u32, &[u8])>,
+        readable: bool,
     ) {
-        let bitmap = picture.and_then(|(width, height, bgra)| unsafe {
-            let props = D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-            };
-            let rt: &ID2D1RenderTarget = ctx;
-            rt.CreateBitmap(
-                D2D_SIZE_U { width, height },
-                Some(bgra.as_ptr().cast()),
-                width * 4,
-                &props,
-            )
-            .ok()
-        });
-        self.thumbs.insert(path, bitmap);
+        let bitmap = picture.and_then(|p| bgra_bitmap(ctx, p));
+        self.thumbs.insert(path, bitmap, readable);
     }
 
     /// The still the seek bar's preview shows, or None for just the time.
     pub fn set_seek_still(&mut self, ctx: &ID2D1DeviceContext5, still: Option<(u32, u32, &[u8])>) {
-        self.seek_still = still.and_then(|(width, height, bgra)| unsafe {
-            let props = D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-            };
-            let rt: &ID2D1RenderTarget = ctx;
-            rt.CreateBitmap(
-                D2D_SIZE_U { width, height },
-                Some(bgra.as_ptr().cast()),
-                width * 4,
-                &props,
-            )
-            .ok()
-        });
+        self.seek_still = still.and_then(|p| bgra_bitmap(ctx, p));
     }
 
     /// Files the last paint showed without a thumbnail.
@@ -1539,6 +1618,7 @@ impl Painter {
     /// Paints the interface over the video, which the renderer has already drawn into the
     /// video area, and the open dialog over both. Runs between BeginDraw and EndDraw.
     pub fn paint(&mut self, ctx: &ID2D1DeviceContext5, s: &Scene) -> Result<()> {
+        self.thumbs.new_paint();
         self.paint_page(ctx, s)?;
         if let Some(g) = &s.layout.customize {
             self.paint_customize(ctx, s, g);
@@ -2268,6 +2348,58 @@ mod tests {
         // Empty space on the control bar is the bar, not a click on the video.
         assert_eq!(shown.hit(1600.0, 1075.0), None);
         assert_eq!(shown.hit(960.0, 500.0), Some(Hit::Video));
+    }
+
+    #[test]
+    fn the_thumbnail_cache_keeps_only_what_was_drawn_lately() {
+        let mut thumbs: Thumbs<()> = Thumbs::default();
+        let path = |i: usize| PathBuf::from(format!(r"C:\videos\{i}.mp4"));
+        // Scrolling past 5000 videos, with the first one on screen all along.
+        for i in 0..5000 {
+            thumbs.insert(path(i), Some(()), true);
+            thumbs.new_paint();
+            assert!(thumbs.get(&path(0)).is_some(), "the one on screen stays");
+        }
+        assert!(thumbs.len() <= THUMB_CACHE, "{} kept", thumbs.len());
+        assert!(thumbs.get(&path(1)).is_none(), "scrolled past long ago");
+        assert!(thumbs.get(&path(4999)).is_some());
+    }
+
+    /// With more thumbnails on screen than the cache holds (a big window in list view), none
+    /// that the latest paint drew goes, or each would be rendered again and drop another.
+    #[test]
+    fn the_thumbnail_cache_keeps_a_screen_bigger_than_it() {
+        let mut thumbs: Thumbs<()> = Thumbs::default();
+        let path = |i: usize| PathBuf::from(format!(r"C:\videos\{i}.mp4"));
+        let shown = THUMB_CACHE + 44;
+        for i in 0..shown {
+            thumbs.insert(path(i), Some(()), true);
+        }
+        thumbs.new_paint();
+        for i in 0..shown {
+            assert!(thumbs.get(&path(i)).is_some(), "{i} is on screen");
+        }
+        thumbs.insert(path(shown), Some(()), true);
+        assert!((0..shown).all(|i| thumbs.get(&path(i)).is_some()));
+    }
+
+    /// A file that couldn't be read (a drive asleep) is asked for again a while later, while
+    /// one with no picture stays as it is.
+    #[test]
+    fn an_unreadable_thumbnail_is_asked_for_again() {
+        let mut thumbs: Thumbs<()> = Thumbs::default();
+        let (asleep, silent) = (PathBuf::from(r"E:\a.mp4"), PathBuf::from(r"C:\m\b.mp3"));
+        thumbs.insert(asleep.clone(), None, false);
+        thumbs.insert(silent.clone(), None, true);
+        assert!(thumbs.get(&asleep).is_some(), "not at once");
+        let then = Instant::now() - 2 * THUMB_RETRY;
+        for path in [&asleep, &silent] {
+            if let Some(t) = thumbs.map.get_mut(path) {
+                t.unreadable = t.unreadable.map(|_| then);
+            }
+        }
+        assert!(thumbs.get(&asleep).is_none());
+        assert!(thumbs.get(&silent).is_some());
     }
 
     #[test]
