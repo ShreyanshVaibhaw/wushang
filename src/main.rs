@@ -381,6 +381,22 @@ struct Opening {
     cancel: Arc<AtomicBool>,
     /// For a tab `in_new_tab` made for it, the tab on screen before, to show again if it fails.
     back: Option<Weak<Shared>>,
+    /// Opened by moving on through the queue: how many more of its files to try if this one
+    /// fails, passing it over. None for a file asked for, whose failure stops there.
+    skips: Option<usize>,
+}
+
+/// What came of a file a tab was opening.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Opened {
+    /// It plays, or the queue's next file opens in its place.
+    Playing,
+    /// It didn't open, and the tab is left empty.
+    Failed,
+    /// It didn't open, and nothing after it in the queue did: the queue's end.
+    Ended,
+    /// It didn't open in a tab made for it, which went.
+    Gone,
 }
 
 impl App {
@@ -497,6 +513,7 @@ impl App {
             ready,
             cancel,
             back: None,
+            skips: None,
         });
         true
     }
@@ -602,9 +619,9 @@ impl App {
         }
     }
 
-    /// Starts what tab `i` was opening once it has opened: None until then, else whether it
-    /// plays. A tab `in_new_tab` made whose stream failed goes again.
-    fn finish_opening(&mut self, i: usize) -> Option<bool> {
+    /// Starts what tab `i` was opening once it has opened: None until then, else what came of it.
+    /// A tab `in_new_tab` made whose stream failed goes again.
+    fn finish_opening(&mut self, i: usize) -> Option<Opened> {
         let tab = &mut self.tabs[i];
         let input = tab.opening.as_ref()?.ready.try_recv().ok()?;
         let o = tab.opening.take()?;
@@ -612,11 +629,25 @@ impl App {
         if i == self.active {
             self.notice = None;
         }
-        let played = self.start(i, &o.path, input.map(|input| (input, o.cancel)));
-        if !played && let Some(back) = o.back {
-            self.drop_new_tab(i, &back);
+        if self.start(i, &o.path, input.map(|input| (input, o.cancel))) {
+            return Some(Opened::Playing);
         }
-        Some(played)
+        if let Some(back) = o.back {
+            self.drop_new_tab(i, &back);
+            return Some(Opened::Gone);
+        }
+        Some(match o.skips {
+            None => Opened::Failed,
+            Some(tries) => {
+                let next = self.tabs[i].queue.next();
+                if self.open_from_queue(i, next, tries) {
+                    Opened::Playing
+                } else {
+                    self.stop(i);
+                    Opened::Ended
+                }
+            }
+        })
     }
 
     /// Closes tab `i`, which `in_new_tab` made for a file that never opened, as long as `back`,
@@ -637,7 +668,7 @@ impl App {
     /// (`playlist`) a file joins the playlist, and anything else plays. Returns whether it
     /// plays.
     fn open_dropped(&mut self, path: PathBuf, playlist: Option<String>) -> bool {
-        if subs::is_subtitle_file(&path) && self.session().is_some() {
+        if subs::is_subtitle_file(&path) && !self.tab().is_empty() {
             self.tab_mut().show_subtitle_file(path);
             return false;
         }
@@ -846,9 +877,11 @@ impl App {
         self.tabs[i].stop();
     }
 
-    /// Pauses every tab, those out of sight too: the sleep timer ran out.
-    fn pause_all(&self) {
-        for tab in &self.tabs {
+    /// Pauses every tab, those out of sight too: the sleep timer ran out. A tab playing
+    /// backwards stops stepping back, as reverse playback runs paused.
+    fn pause_all(&mut self) {
+        for tab in &mut self.tabs {
+            tab.reverse = None;
             if !tab.shared.paused.load(Relaxed) {
                 tab.shared.toggle_pause();
             }
@@ -861,9 +894,11 @@ impl App {
     /// clock from video when it has no sound, and moves on at the end of a file. Returns whether
     /// it reached the end of its queue and stopped.
     fn play_unseen(&mut self, i: usize) -> bool {
-        // A new tab whose stream failed may have gone.
-        if self.finish_opening(i) == Some(false) {
-            return false;
+        match self.finish_opening(i) {
+            // A new tab whose stream failed may have gone.
+            Some(Opened::Gone | Opened::Failed) => return false,
+            Some(Opened::Ended) => return true,
+            Some(Opened::Playing) | None => {}
         }
         let tab = &mut self.tabs[i];
         tab.step_reverse();
@@ -1320,16 +1355,44 @@ impl App {
 
     /// At the end of tab `i`'s file: the same one again under Repeat One, else the next.
     fn advance(&mut self, i: usize) -> bool {
-        self.tabs[i]
-            .queue
-            .on_end()
-            .is_some_and(|p| self.open(i, &p))
+        let tries = self.tabs[i].queue.items().len();
+        let path = self.tabs[i].queue.on_end();
+        self.open_from_queue(i, path, tries)
+    }
+
+    /// Opens `path`, which moving on through tab `i`'s queue reached, passing over files that
+    /// can't open (moved or deleted), as VLC's playlist does. At most `tries` files are tried,
+    /// so a queue of missing files under Repeat All still ends. A file that opens later (a
+    /// stream, or in a tab out of sight) carries the rest of the tries, for `finish_opening`.
+    fn open_from_queue(&mut self, i: usize, mut path: Option<PathBuf>, mut tries: usize) -> bool {
+        while let Some(p) = path {
+            if tries == 0 {
+                return false;
+            }
+            tries -= 1;
+            if self.open(i, &p) {
+                if let Some(o) = self.tabs[i].opening.as_mut() {
+                    o.skips = Some(tries);
+                }
+                return true;
+            }
+            path = self.tabs[i].queue.next();
+        }
+        false
     }
 
     /// Appends files to the queue, for the panel's + and the menus' "Add to Queue".
     pub fn add_to_queue(&mut self, paths: Vec<PathBuf>) {
         if !paths.is_empty() {
-            self.tab_mut().queue.add(paths);
+            let tab = self.tab_mut();
+            tab.queue.add(paths);
+            // A stream still connecting moves on to them if it fails, with tries enough for the
+            // whole queue, and a tab made for it stays for them.
+            if let Some(o) = tab.opening.as_mut() {
+                let n = tab.queue.items().len();
+                o.skips = Some(o.skips.map_or(n, |s| s.max(n)));
+                o.back = None;
+            }
             self.queue_changed();
         }
     }
@@ -1873,7 +1936,8 @@ impl Tab {
         }
         let paused = self.shared.paused.load(Relaxed);
         if on {
-            let Some(at) = self.session.as_ref().and_then(Session::position) else {
+            // Where it is, or where it's going while the clock waits after a seek.
+            let Some(at) = self.session.as_ref().map(Session::place) else {
                 return;
             };
             if !paused {
@@ -2197,8 +2261,14 @@ fn run() -> Result<(), Box<dyn Error>> {
         fetch_network(&mut app);
         app.take_recordings();
         app.watch_conversion();
-        if app.finish_opening(app.active).is_some() {
+        if let Some(opened) = app.finish_opening(app.active) {
             UI.with_borrow_mut(|ui| ui.dirty = true);
+            // The queue ran out of files that open: its end, which may quit, per Settings.
+            if opened == Opened::Ended && app.quit_at_end() {
+                unsafe {
+                    _ = DestroyWindow(hwnd);
+                };
+            }
         }
         // While a dropped stream opens again, the notice says so; it fades once it plays.
         if app.tab().shared.reconnecting.load(Relaxed) {
@@ -2966,10 +3036,7 @@ fn handle(app: &mut App, hwnd: HWND, hit: Hit) {
         Hit::Next => _ = app.step(1),
         Hit::Previous => {
             // Like VLC: back to the start, or to the previous file when already near it.
-            let near_start = app
-                .session()
-                .and_then(Session::position)
-                .is_none_or(|t| t < 3.0);
+            let near_start = app.session().map(Session::place).is_none_or(|t| t < 3.0);
             if !(near_start && app.step(-1)) {
                 app.tab().shared.seek_to(0.0);
             }
@@ -3231,7 +3298,8 @@ fn menu_action(app: &mut App, hwnd: HWND, action: MenuAction) {
         }
         // Files join the queue, or play when nothing is open.
         MenuAction::AddToQueue(paths) => {
-            if app.session().is_some() {
+            // A stream still connecting has a queue to add to as much as one playing.
+            if !app.tab().is_empty() {
                 app.add_to_queue(paths);
             } else if let Some(first) = paths.first().cloned()
                 && app.play(&first, paths)
@@ -3314,8 +3382,6 @@ fn menu_action(app: &mut App, hwnd: HWND, action: MenuAction) {
                 ui.toggle_queue();
             }
         }),
-        MenuAction::ToggleRepeat => app.tab_mut().queue.cycle_repeat(),
-        MenuAction::ToggleShuffle => app.tab_mut().queue.toggle_shuffle(),
         MenuAction::ShowShortcuts => open_dialog(app, Dialog::Shortcuts),
         MenuAction::ShowAbout => open_dialog(app, Dialog::About),
         MenuAction::NewPlaylist(files) => open_dialog(app, Dialog::NewPlaylist { files }),
@@ -3411,7 +3477,7 @@ fn add_subtitle_to(app: &mut App, path: &Path, subs: PathBuf) {
 fn play_playlist(app: &mut App, name: &str, shuffle: bool) {
     let mut items = app.library.playlist_items(name);
     if shuffle {
-        shuffle_in_place(&mut items);
+        queue::shuffle(&mut items);
     }
     let Some(first) = items.first().cloned() else {
         return;
@@ -3419,20 +3485,6 @@ fn play_playlist(app: &mut App, name: &str, shuffle: bool) {
     app.mark_playlist(name);
     if app.play(&first, items) {
         show_player();
-    }
-}
-
-/// Fisher-Yates with a xorshift seeded from the clock; good enough for a play order.
-fn shuffle_in_place<T>(items: &mut [T]) {
-    let mut x = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(1, |d| d.as_nanos() as u64)
-        | 1;
-    for i in (1..items.len()).rev() {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        items.swap(i, (x % (i as u64 + 1)) as usize);
     }
 }
 
@@ -5474,6 +5526,130 @@ mod tests {
         assert_eq!(app.session().map(|s| s.path.clone()), Some(video));
         assert!(app.tab().subtitles().is_some());
         assert_eq!(app.tab().external.last().map(|(p, _)| p), Some(&srt));
+
+        // On a stream still connecting it is picked for it, and the stream goes on connecting.
+        assert!(app.play_file(Path::new("http://10.255.255.1/live.ts")));
+        app.open_dropped(srt.clone(), None);
+        assert!(app.tab().opening.is_some(), "the stream still connects");
+        assert_eq!(app.tab().external.last().map(|(p, _)| p), Some(&srt));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The sleep timer stops every tab, one playing backwards too: reverse playback runs paused,
+    /// stepping back on its own, and pausing passed it by.
+    #[test]
+    fn the_sleep_timer_stops_reverse_playback() {
+        let (mut app, dir, _one) = test_app("sleep-reverse");
+        assert!(app.play_file(&media("test_60s_noaudio.mp4")));
+        app.tab().shared.seek_to(20.0);
+        app.tab_mut().set_reverse(true);
+        assert!(app.tab().reverse.is_some());
+        app.pause_all();
+        assert!(app.tab().reverse.is_none());
+        assert!(app.tab().shared.paused.load(Relaxed));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A file of the queue that can't open (moved or deleted) is passed over, on screen and out
+    /// of sight, as in VLC's playlist; a queue with nothing left that opens ends.
+    #[test]
+    fn a_missing_file_in_the_queue_is_passed_over() {
+        let (mut app, dir, _one) = test_app("missing-in-queue");
+        let (short, gone) = (media("test_subs.mkv"), dir.join("gone.mp4"));
+        let next = media("test_h264.mp4");
+        PREFS.with_borrow_mut(|p| p.at_end = 1);
+        let queue = vec![short.clone(), gone.clone(), next.clone()];
+        assert!(app.play(&short, queue.clone()));
+        assert!(app.advance(0), "the missing file's neighbour plays");
+        assert_eq!(app.session().map(|s| s.path.clone()), Some(next.clone()));
+        // Every file left is gone: the queue ends.
+        let all_gone = vec![short.clone(), gone.clone(), dir.join("gone 2.mp4")];
+        assert!(app.play(&short, all_gone));
+        assert!(!app.advance(0));
+
+        // Out of sight, where the next file opens in the background.
+        assert!(app.play(&short, queue));
+        assert!(app.in_new_tab(|app| app.play_file(&media("test_60s_noaudio.mp4"))));
+        assert!(app.advance(0));
+        let on = |app: &App| (app.tabs[0].session.as_ref()).is_some_and(|s| s.path == next);
+        assert!(passes(&mut app, 10.0, on), "{:?}", app.tabs[0].info().title);
+        app.stop(1);
+
+        // Out of sight with every file left gone, the background opens fail one by one, and
+        // that is its queue's end too — under Repeat All too, where the queue wraps round.
+        let gone_too = dir.join("gone 2.mp4");
+        app.tabs[0].queue = Queue::new(
+            vec![gone_too.clone(), gone.clone(), dir.join("gone 3.mp4")],
+            Some(&gone_too),
+        );
+        app.tabs[0].queue.set_repeat(queue::Repeat::All);
+        assert!(app.advance(0));
+        let start = Instant::now();
+        let mut ended = false;
+        while !ended && start.elapsed() < Duration::from_secs(10) {
+            ended = app.play_unseen(0);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ended && app.quit_at_end());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// "Add to Queue" while a stream connects adds to its queue, and the stream goes on
+    /// connecting; if the stream then fails, playback moves on to what was added.
+    #[test]
+    fn add_to_queue_keeps_a_stream_that_connects() {
+        let (mut app, dir, _one) = test_app("queue-while-connecting");
+        let slow = PathBuf::from("http://10.255.255.1/live.ts");
+        assert!(app.play_file(&slow));
+        assert!(app.tab().opening.is_some());
+        let file = media("test_60s_noaudio.mp4");
+        menu_action(
+            &mut app,
+            HWND::default(),
+            MenuAction::AddToQueue(vec![file.clone()]),
+        );
+        assert!(app.tab().opening.is_some(), "the stream still connects");
+        assert!(app.tab().queue.items().contains(&file));
+
+        // A stream that then fails moves on to what was added after it.
+        PREFS.with_borrow_mut(|p| {
+            p.net_reconnect = false;
+            p.net_timeout = 2;
+        });
+        assert!(app.play_file(Path::new("http://127.0.0.1:9/live.ts")));
+        menu_action(
+            &mut app,
+            HWND::default(),
+            MenuAction::AddToQueue(vec![file.clone()]),
+        );
+        let on = |app: &App| app.session().is_some_and(|s| s.path == file);
+        assert!(passes(&mut app, 10.0, on), "{:?}", app.notice);
+
+        // So does one in a tab made for it, which stays for what was added.
+        let refused = PathBuf::from("http://127.0.0.1:9/live.ts");
+        assert!(app.in_new_tab(|app| app.play_file(&refused)));
+        let (tabs, new) = (app.tabs.len(), app.active);
+        menu_action(
+            &mut app,
+            HWND::default(),
+            MenuAction::AddToQueue(vec![file.clone()]),
+        );
+        let on_new = |app: &App| {
+            app.tabs.len() == tabs
+                && (app.tabs[new].session.as_ref()).is_some_and(|s| s.path == file)
+        };
+        assert!(passes(&mut app, 10.0, on_new), "{:?}", app.notice);
+
+        // And one moving on through its queue with no tries left gets more for what was added.
+        assert!(app.play_file(Path::new("http://10.255.255.1/live.ts")));
+        app.tab_mut().opening.as_mut().unwrap().skips = Some(0);
+        menu_action(
+            &mut app,
+            HWND::default(),
+            MenuAction::AddToQueue(vec![file.clone()]),
+        );
+        let n = app.tab().queue.items().len();
+        assert_eq!(app.tab().opening.as_ref().unwrap().skips, Some(n));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
