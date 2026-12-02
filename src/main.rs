@@ -60,6 +60,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
@@ -108,6 +109,9 @@ static DURATION: AtomicU64 = AtomicU64::new(0);
 static QUIT: AtomicBool = AtomicBool::new(false);
 /// A file dropped on the window; the render loop opens it.
 static OPEN: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Files forwarded from another launch (Explorer double-click, Open With, or command line) while
+/// running; the render loop plays each batch in a new tab.
+static OPEN_PLAY: Mutex<Vec<Vec<PathBuf>>> = Mutex::new(Vec::new());
 static RESIZED: AtomicBool = AtomicBool::new(false);
 /// Screens changed (HDR mode, brightness, layout) or the window moved: check for HDR again.
 static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
@@ -1075,6 +1079,22 @@ impl App {
             }
         }
         played
+    }
+
+    /// Plays files opened from Explorer or another launch while running in a new tab, so what
+    /// plays already plays on: one file with the rest of its folder queued, several in their
+    /// order.
+    fn play_opened(&mut self, opened: Vec<PathBuf>) -> bool {
+        let Some(first) = opened.first().cloned() else {
+            return false;
+        };
+        self.in_new_tab(|app| {
+            if opened.len() > 1 {
+                app.play(&first, opened)
+            } else {
+                app.play_file(&first)
+            }
+        })
     }
 
     /// The subtitle look: Settings', at the size of the tab on screen.
@@ -2052,10 +2072,10 @@ fn section_of(path: &Path) -> Section {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let started = Instant::now();
-    const USAGE: &str = "usage: wushang [--sw] [--play-and-exit] [file or stream address]";
+    const USAGE: &str = "usage: wushang [--sw] [--play-and-exit] [file or stream address ...]";
     let mut software = false;
     let mut play_and_exit = false;
-    let mut path = None;
+    let mut paths: Vec<PathBuf> = Vec::new();
     for arg in std::env::args_os().skip(1) {
         if arg == "--sw" {
             software = true;
@@ -2064,11 +2084,16 @@ fn run() -> Result<(), Box<dyn Error>> {
         } else if arg.to_string_lossy().starts_with("--") {
             return Err(format!("unknown option {arg:?}\n{USAGE}").into());
         } else {
-            path = Some(PathBuf::from(arg));
+            paths.push(PathBuf::from(arg));
         }
     }
-    if play_and_exit && path.is_none() {
+    if play_and_exit && paths.len() != 1 {
         return Err(USAGE.into());
+    }
+    // If another wushang window for the same home is already open, hand the files to it so they
+    // open in a new tab there instead of starting a second player.
+    if !paths.is_empty() && !play_and_exit && !software && forward_to_running(&paths) {
+        return Ok(());
     }
     // Off the window's thread; it only writes the registry when the exe has moved.
     thread::spawn(assoc::register);
@@ -2103,12 +2128,12 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
     let mut app = App::new(first, hw, &settings, &Library::default_dir());
     refresh_devices(&app.capture_devices);
-    if let Some(path) = &path {
+    if let Some(first) = paths.first().cloned() {
         let opened = if play_and_exit {
             // Measurement runs play exactly this file from the start.
             let tab = &mut app.tabs[0];
             tab.session = Some(Session::open(
-                path,
+                &first,
                 None,
                 &TrackChoice::default(),
                 &tab.shared,
@@ -2116,11 +2141,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                 &tab.audio,
             )?);
             true
+        } else if paths.len() > 1 {
+            app.play(&first, paths)
         } else {
-            app.play_file(path)
+            app.play_file(&first)
         };
         if !opened {
-            return Err(format!("cannot play {path:?}").into());
+            return Err(format!("cannot play {first:?}").into());
         }
         UI.with_borrow_mut(|ui| ui.show(Page::Player));
     }
@@ -2183,6 +2210,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut frame = || -> Result<bool, Box<dyn Error>> {
         for (then, paths) in PICKED.take() {
             use_picked(&mut app, then, paths);
+        }
+        for opened in std::mem::take(&mut *OPEN_PLAY.lock().unwrap()) {
+            if app.play_opened(opened) {
+                show_player();
+            }
         }
         // Nothing to show in the mini player once playback ends: the full window comes back,
         // on the player page while other tabs have something open.
@@ -3980,11 +4012,138 @@ fn window_title(session: Option<&Session>) -> String {
     }
 }
 
+/// `WM_COPYDATA` tag identifying a batch of files forwarded from another wushang launch.
+const COPYDATA_OPEN: usize = 0x5755_5348;
+/// Upper bound on a forwarded path batch (in bytes), keeping a malformed message bounded.
+const MAX_COPYDATA_BYTES: usize = 1 << 20;
+
+/// The Win32 window class for this instance's data directory. Normal runs use `"wushang"`;
+/// runs with a custom `WUSHANG_HOME` get a distinct class so tests and separate profiles never
+/// forward files into another instance's window.
+fn window_class() -> String {
+    window_class_for(std::env::var_os("WUSHANG_HOME").as_deref())
+}
+
+fn window_class_for(home: Option<&std::ffi::OsStr>) -> String {
+    let Some(home) = home.filter(|s| !s.is_empty()) else {
+        return "wushang".to_owned();
+    };
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in home.as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("wushang-{hash:016x}")
+}
+
+/// Resolves relative file paths against the caller's working directory before forwarding them to
+/// a running window, which may have started elsewhere; stream/disc/capture addresses stay as is.
+fn resolve_cli_paths(paths: &[PathBuf], cwd: Option<&Path>) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .map(|p| {
+            if net::is_address(p) || p.is_absolute() {
+                p.clone()
+            } else if let Some(cwd) = cwd {
+                cwd.join(p)
+            } else {
+                p.clone()
+            }
+        })
+        .collect()
+}
+
+/// Encodes paths as UTF-16 code units separated by NUL for `WM_COPYDATA`.
+fn encode_open_paths(paths: &[PathBuf]) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut out = Vec::new();
+    for (i, path) in paths.iter().enumerate() {
+        if i > 0 {
+            out.push(0);
+        }
+        out.extend(path.as_os_str().encode_wide());
+    }
+    out
+}
+
+/// Decodes NUL-separated UTF-16 paths from `WM_COPYDATA`.
+fn decode_open_paths(words: &[u16]) -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    words
+        .split(|&w| w == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| PathBuf::from(std::ffi::OsString::from_wide(s)))
+        .collect()
+}
+
+/// Reads a validated `COPYDATA_OPEN` payload from `data`.
+fn decode_copydata(data: &COPYDATASTRUCT) -> Vec<PathBuf> {
+    let bytes = data.cbData as usize;
+    if data.dwData != COPYDATA_OPEN
+        || bytes == 0
+        || bytes > MAX_COPYDATA_BYTES
+        || bytes % size_of::<u16>() != 0
+        || data.lpData.is_null()
+    {
+        return Vec::new();
+    }
+    let count = bytes / size_of::<u16>();
+    let mut words = vec![0u16; count];
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            data.lpData as *const u8,
+            words.as_mut_ptr() as *mut u8,
+            bytes,
+        );
+    }
+    decode_open_paths(&words)
+}
+
+/// Hands `paths` to an already-running wushang window for the same `WUSHANG_HOME`, returning true
+/// when that window accepted them so this process can exit.
+fn forward_to_running(paths: &[PathBuf]) -> bool {
+    let class = HSTRING::from(window_class());
+    let Ok(hwnd) = (unsafe { FindWindowW(&class, None) }) else {
+        return false;
+    };
+    let cwd = std::env::current_dir().ok();
+    let resolved = resolve_cli_paths(paths, cwd.as_deref());
+    let words = encode_open_paths(&resolved);
+    let bytes = words.len() * size_of::<u16>();
+    if bytes == 0 || bytes > MAX_COPYDATA_BYTES {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid != 0 {
+        unsafe { _ = AllowSetForegroundWindow(pid) };
+    }
+    let data = COPYDATASTRUCT {
+        dwData: COPYDATA_OPEN,
+        cbData: bytes as u32,
+        lpData: words.as_ptr() as *mut _,
+    };
+    let mut result = 0usize;
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&data as *const COPYDATASTRUCT as isize),
+            SMTO_ABORTIFHUNG,
+            5_000,
+            Some(&mut result),
+        )
+    };
+    sent.0 != 0 && result != 0
+}
+
 fn create_window(title: &str, (video_w, video_h): (u32, u32)) -> windows::core::Result<HWND> {
     unsafe {
         // Without this Windows bitmap-scales the window on high-DPI screens and blurs everything.
         _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None)?;
+        let class_name = HSTRING::from(window_class());
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_DBLCLKS,
@@ -3994,7 +4153,7 @@ fn create_window(title: &str, (video_w, video_h): (u32, u32)) -> windows::core::
             // The taskbar and Alt+Tab icon: group 1 from build.rs, at the screen's size.
             hIcon: LoadIconW(Some(instance.into()), PCWSTR(1 as _)).unwrap_or_default(),
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
-            lpszClassName: w!("wushang"),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
         RegisterClassExW(&class);
@@ -4013,7 +4172,7 @@ fn create_window(title: &str, (video_w, video_h): (u32, u32)) -> windows::core::
             ((f64::from(video_h) * fit + chrome_h) as i32).max((MIN_SIZE.1 * scale as f32) as i32);
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
-            w!("wushang"),
+            &class_name,
             &HSTRING::from(title),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
@@ -4338,6 +4497,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     _ => {}
                 }
             }
+        }
+        WM_COPYDATA => {
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
+            let data = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+            let paths = decode_copydata(data);
+            if paths.is_empty() {
+                return LRESULT(0);
+            }
+            OPEN_PLAY.lock().unwrap().push(paths);
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                _ = SetForegroundWindow(hwnd);
+            }
+            return LRESULT(1);
         }
         WM_DROPFILES => {
             let drop = HDROP(wparam.0 as _);
@@ -5678,5 +5855,87 @@ mod tests {
         assert!(ui::menu::has_place_menu(&Place::Videos));
         assert!(!ui::menu::has_place_menu(&Place::Recent));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A file opened from Explorer while another plays opens in a new tab, and the first plays
+    /// on; into an empty tab on screen it goes as it is.
+    #[test]
+    fn files_opened_from_explorer_open_in_a_new_tab() {
+        let (mut app, dir, _one) = test_app("explorer-open");
+        let (first, second) = (media("test_60s_noaudio.mp4"), media("test_subs.mkv"));
+        assert!(app.play_opened(vec![first.clone()]));
+        assert_eq!((app.tabs.len(), app.active), (1, 0));
+
+        assert!(app.play_opened(vec![second.clone()]));
+        assert_eq!((app.tabs.len(), app.active), (2, 1));
+        let path = |app: &App, i: usize| app.tabs[i].session.as_ref().map(|s| s.path.clone());
+        assert_eq!(path(&app, 0), Some(first.clone()));
+        assert_eq!(path(&app, 1), Some(second.clone()));
+
+        // Several at once share one tab, queued in their order.
+        assert!(app.play_opened(vec![second.clone(), first.clone()]));
+        assert_eq!((app.tabs.len(), app.active), (3, 2));
+        assert_eq!(app.tab().queue.items(), [second, first]);
+
+        // One that can't open leaves the tabs as they were.
+        assert!(!app.play_opened(vec![media("missing.mp4")]));
+        assert_eq!((app.tabs.len(), app.active), (3, 2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Forwarded launch paths round-trip through `WM_COPYDATA`, resolve relative paths against
+    /// the caller's directory while keeping stream addresses intact, and isolate custom
+    /// `WUSHANG_HOME` instances into distinct window classes.
+    #[test]
+    fn copydata_open_paths_round_trip() {
+        let paths = vec![
+            PathBuf::from(r"C:\Videos\clip one.mp4"),
+            PathBuf::from(r"C:\Music\日本語.flac"),
+            PathBuf::from("https://example.com/live.m3u8"),
+        ];
+        let words = encode_open_paths(&paths);
+        let data = COPYDATASTRUCT {
+            dwData: COPYDATA_OPEN,
+            cbData: (words.len() * size_of::<u16>()) as u32,
+            lpData: words.as_ptr() as *mut _,
+        };
+        assert_eq!(decode_copydata(&data), paths);
+
+        // Wrong magic, odd byte count, or empty payload is rejected.
+        let bad_tag = COPYDATASTRUCT { dwData: 0, ..data };
+        assert!(decode_copydata(&bad_tag).is_empty());
+        let odd_bytes = COPYDATASTRUCT { cbData: 3, ..data };
+        assert!(decode_copydata(&odd_bytes).is_empty());
+
+        // Relative paths resolve against cwd; absolute paths and stream addresses stay as is.
+        let cwd = Path::new(r"C:\work");
+        let resolved = resolve_cli_paths(
+            &[
+                PathBuf::from("clip.mp4"),
+                PathBuf::from(r"D:\other\film.mkv"),
+                PathBuf::from("https://example.com/stream.m3u8"),
+            ],
+            Some(cwd),
+        );
+        assert_eq!(
+            resolved,
+            vec![
+                PathBuf::from(r"C:\work\clip.mp4"),
+                PathBuf::from(r"D:\other\film.mkv"),
+                PathBuf::from("https://example.com/stream.m3u8"),
+            ]
+        );
+
+        // Default runs share `"wushang"`; custom `WUSHANG_HOME` gets a distinct, deterministic class.
+        assert_eq!(window_class_for(None), "wushang");
+        assert_eq!(window_class_for(Some(std::ffi::OsStr::new(""))), "wushang");
+        let a = window_class_for(Some(std::ffi::OsStr::new(r"C:\tmp\home-a")));
+        let b = window_class_for(Some(std::ffi::OsStr::new(r"C:\tmp\home-b")));
+        assert_ne!(a, "wushang");
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            window_class_for(Some(std::ffi::OsStr::new(r"C:\tmp\home-a")))
+        );
     }
 }
