@@ -5,18 +5,24 @@
 //! A stream is stored as a `PathBuf` holding its URL wherever the rest of the app
 //! expects a file path; [`is_url_path`] tells the two apart.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Networking::WinHttp::*;
 use windows::core::{HSTRING, PCWSTR};
 
 /// Where the radio directory comes from: the community run Radio Browser, no key needed.
 const RADIO_DIRECTORY: &str = "https://de1.api.radio-browser.info/xml/stations/topvote/100";
-/// Feeds and directories bigger than this are not worth parsing.
-const MAX_FETCH: usize = 4 << 20;
+/// Feeds and directories bigger than this are not worth parsing. A podcast that has run for
+/// years lists every episode with its show notes, and such feeds reach 10 MB and more.
+const MAX_FETCH: usize = 32 << 20;
+/// How long a feed, the radio directory or the release check may take in all. One thread
+/// serves them in turn, so a server trickling its answer must not hold it for longer.
+const FETCH_DEADLINE: Duration = Duration::from_secs(180);
 
 /// The schemes FFmpeg can open as a stream here, and that the slim build carries protocols for.
 /// See `scripts/build-ffmpeg.sh`: rtmp, mms, srt and ftp would need more of FFmpeg.
@@ -111,15 +117,37 @@ pub fn normalize_url(raw: &str) -> Result<String, String> {
     Err("That doesn't look like a stream address.".into())
 }
 
+/// One address taken apart into scheme, optional user[:password], host[:port] and path/query/hash.
+struct UrlParts<'a> {
+    scheme: &'a str,
+    credentials: Option<&'a str>,
+    server: &'a str,
+    rest: &'a str,
+}
+
+/// Splits `scheme://[credentials@]server[rest]`, taking the server after the last `@` before
+/// `/`, `?` or `#`, as browsers read them.
+fn split_url(url: &str) -> Option<UrlParts<'_>> {
+    let (scheme, after) = url.split_once("://")?;
+    let (authority, rest) = after.split_at(after.find(['/', '?', '#']).unwrap_or(after.len()));
+    let (credentials, server) = match authority.rsplit_once('@') {
+        Some((credentials, server)) => (Some(credentials), server),
+        None => (None, authority),
+    };
+    Some(UrlParts {
+        scheme,
+        credentials,
+        server,
+        rest,
+    })
+}
+
 /// The server part of an address: `example.com`, without scheme, credentials or port.
 pub fn host_of(url: &str) -> Option<String> {
-    let rest = url.split_once("://")?.1;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let authority = authority.rsplit('@').next()?;
-    let host = if let Some(v6) = authority.strip_prefix('[') {
-        v6.split(']').next()?
-    } else {
-        authority.split(':').next()?
+    let server = split_url(url)?.server;
+    let host = match server.strip_prefix('[') {
+        Some(v6) => v6.split(']').next()?,
+        None => server.split(':').next()?,
     };
     (!host.is_empty()).then(|| host.to_owned())
 }
@@ -129,10 +157,7 @@ pub fn host_of(url: &str) -> Option<String> {
 pub fn url_name(url: &str) -> String {
     let no_query = url.split(['?', '#']).next().unwrap_or(url);
     // Only the path counts, so `user:password@host` never becomes the name on screen.
-    let path = match no_query.split_once("://") {
-        Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
-        None => no_query,
-    };
+    let path = split_url(no_query).map_or(no_query, |p| p.rest);
     let last = path.rsplit('/').next().unwrap_or("");
     let name = percent_decode(last);
     if name.is_empty() || name == url {
@@ -144,19 +169,11 @@ pub fn url_name(url: &str) -> String {
 
 /// The address with any password hidden, for logs and error messages.
 pub fn redact(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
+    let Some(p) = split_url(url) else {
         return url.to_owned();
     };
-    let Some(at) = rest.find('@') else {
-        return url.to_owned();
-    };
-    let (userinfo, tail) = rest.split_at(at);
-    // An '@' in the path is not credentials.
-    if userinfo.contains(['/', '?', '#']) {
-        return url.to_owned();
-    }
-    match userinfo.split_once(':') {
-        Some((user, _)) => format!("{scheme}://{user}:***{tail}"),
+    match p.credentials.and_then(|c| c.split_once(':')) {
+        Some((user, _)) => format!("{}://{user}:***@{}{}", p.scheme, p.server, p.rest),
         None => url.to_owned(),
     }
 }
@@ -302,6 +319,7 @@ pub struct Station {
 /// order. `url_resolved` wins over `url`, as it is the address that last worked.
 pub fn parse_stations(text: &str) -> Vec<Station> {
     let mut out: Vec<Station> = Vec::new();
+    let mut seen = HashSet::new();
     let mut rest = text;
     while let Some(at) = rest.find("<station") {
         let after = &rest[at + 8..];
@@ -318,7 +336,7 @@ pub fn parse_stations(text: &str) -> Vec<Station> {
             .filter(|u| !u.is_empty())
             .or_else(|| attr(tag, "url"))
             .unwrap_or_default();
-        if name.is_empty() || !is_web_url(&url) || out.iter().any(|s: &Station| s.url == url) {
+        if name.is_empty() || !is_web_url(&url) || !seen.insert(url.clone()) {
             continue;
         }
         out.push(Station {
@@ -439,49 +457,99 @@ fn resolve(base: &str, href: &str) -> String {
     if is_url(href) || href.contains("://") {
         return href.to_owned();
     }
-    let Some((scheme, rest)) = base.split_once("://") else {
+    let Some(UrlParts {
+        scheme,
+        server,
+        rest,
+        ..
+    }) = split_url(base)
+    else {
         return href.to_owned();
     };
-    let authority = rest.split('/').next().unwrap_or("");
     if let Some(path) = href.strip_prefix("//") {
         return format!("{scheme}://{path}");
     }
     if href.starts_with('/') {
-        return format!("{scheme}://{authority}{href}");
+        return format!("{scheme}://{server}{href}");
     }
-    let dir = base.rsplit_once('/').map_or(base, |(d, _)| d);
-    format!("{dir}/{href}")
+    // The feed's folder comes from its path alone: "https://example.com" has none, and a
+    // slash in the query is no folder.
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+    format!("{scheme}://{server}{dir}/{href}")
 }
 
 /// Fetches `url` (http or https) and returns the body as text. Follows redirects,
-/// honours the system proxy, and gives up after `timeout` per stage.
+/// honours the system proxy, and gives up after `timeout` per stage or
+/// [`FETCH_DEADLINE`] in all.
 pub fn fetch_text(url: &str, timeout: Duration) -> Result<String, String> {
-    fetch(url, timeout, MAX_FETCH).map(|body| String::from_utf8_lossy(&body).into_owned())
+    fetch(url, timeout, FETCH_DEADLINE, MAX_FETCH)
+        .map(|body| String::from_utf8_lossy(&body).into_owned())
 }
 
-/// Fetches `url` (http or https) as bytes, up to `max` of them, like [`fetch_text`].
-pub fn fetch(url: &str, timeout: Duration, max: usize) -> Result<Vec<u8>, String> {
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| format!("{} is not a web address", redact(url)))?;
+/// Fetches `url` (http or https) as bytes, up to `max` of them, like [`fetch_text`], giving up
+/// after `deadline` from the first lookup to the body's last byte.
+pub fn fetch(
+    url: &str,
+    timeout: Duration,
+    deadline: Duration,
+    max: usize,
+) -> Result<Vec<u8>, String> {
+    get(url, timeout, deadline, max).map(|(body, _)| body)
+}
+
+/// [`fetch`], with the address the body came from once redirects were followed.
+fn get(
+    url: &str,
+    timeout: Duration,
+    deadline: Duration,
+    max: usize,
+) -> Result<(Vec<u8>, String), String> {
+    // A user name and password in the address are never sent anywhere.
+    let UrlParts {
+        scheme,
+        server,
+        rest,
+        ..
+    } = split_url(url).ok_or_else(|| format!("{} is not a web address", redact(url)))?;
     let secure = match scheme.to_ascii_lowercase().as_str() {
         "http" => false,
         "https" => true,
         _ => return Err(format!("only http and https load, not {scheme}")),
     };
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let authority = authority.rsplit('@').next().unwrap_or(authority);
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
-            (h, p.parse().map_err(|_| "bad port".to_owned())?)
+    let (host, port) = if let Some(v6) = server.strip_prefix('[') {
+        let (h, after) = v6.split_once(']').ok_or_else(|| "bad host".to_owned())?;
+        let port = match after.strip_prefix(':') {
+            Some(p) if p.chars().all(|c| c.is_ascii_digit()) => {
+                p.parse().map_err(|_| "bad port".to_owned())?
+            }
+            None if after.is_empty() => {
+                if secure {
+                    443
+                } else {
+                    80
+                }
+            }
+            _ => return Err("bad port".to_owned()),
+        };
+        (h, port)
+    } else {
+        match server.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
+                (h, p.parse().map_err(|_| "bad port".to_owned())?)
+            }
+            _ => (server, if secure { 443 } else { 80 }),
         }
-        _ => (authority, if secure { 443 } else { 80 }),
     };
-    let host = host.trim_matches(['[', ']']);
-    let ms = (timeout.as_millis()).clamp(1_000, 60_000) as i32;
+    let path = rest.split('#').next().unwrap_or("");
+    let path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
+    let stage = timeout.clamp(Duration::from_secs(1), Duration::from_secs(60));
+    let ms = stage.as_millis() as i32;
+    let finish_by = Instant::now() + deadline;
 
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let agent = HSTRING::from(concat!("wushang/", env!("CARGO_PKG_VERSION")));
@@ -503,7 +571,13 @@ pub fn fetch(url: &str, timeout: Duration, max: usize) -> Result<Vec<u8>, String
             return Err(format!("network: {}", windows::core::Error::from_thread()));
         }
         let session = Handle(session);
-        WinHttpSetTimeouts(session.0, ms, ms, ms, ms).map_err(|e| format!("network: {e}"))?;
+        let init_ms = (finish_by
+            .saturating_duration_since(Instant::now())
+            .min(stage)
+            .as_millis() as i32)
+            .clamp(1, ms);
+        WinHttpSetTimeouts(session.0, init_ms, init_ms, init_ms, init_ms)
+            .map_err(|e| format!("network: {e}"))?;
         let connect = WinHttpConnect(session.0, PCWSTR(wide(host).as_ptr()), port, 0);
         if connect.is_null() {
             return Err(format!("network: {}", windows::core::Error::from_thread()));
@@ -517,7 +591,7 @@ pub fn fetch(url: &str, timeout: Duration, max: usize) -> Result<Vec<u8>, String
         let request = WinHttpOpenRequest(
             connect.0,
             PCWSTR(wide("GET").as_ptr()),
-            PCWSTR(wide(path).as_ptr()),
+            PCWSTR(wide(&path).as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
             std::ptr::null(),
@@ -526,21 +600,42 @@ pub fn fetch(url: &str, timeout: Duration, max: usize) -> Result<Vec<u8>, String
         if request.is_null() {
             return Err(format!("network: {}", windows::core::Error::from_thread()));
         }
-        let request = Handle(request);
+        let request = RequestGuard::new(request);
+        _ = WinHttpSetTimeouts(request.raw(), init_ms, init_ms, init_ms, init_ms);
+        let init_u32 = init_ms as u32;
+        _ = WinHttpSetOption(
+            Some(request.raw() as *const _),
+            WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT,
+            Some(&init_u32.to_ne_bytes()),
+        );
         // Feeds and directories redirect between hosts; follow, but never from https down to
         // http, where anyone on the network could swap what comes back (an update, say).
         _ = WinHttpSetOption(
-            Some(request.0 as *const _),
+            Some(request.raw() as *const _),
             WINHTTP_OPTION_REDIRECT_POLICY,
             Some(&WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_ne_bytes()),
         );
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0)
-            .and_then(|()| WinHttpReceiveResponse(request.0, std::ptr::null_mut()))
-            .map_err(|e| format!("cannot reach {}: {e}", host_of(url).unwrap_or_default()))?;
+        let Some(left) = finish_by.checked_duration_since(Instant::now()) else {
+            return Err(format!("{host} took too long to send it"));
+        };
+        request.arm(Instant::now() + left.min(stage));
+        let sent = WinHttpSendRequest(request.raw(), None, None, 0, 0, 0)
+            .and_then(|()| WinHttpReceiveResponse(request.raw(), std::ptr::null_mut()));
+        if request.disarm() {
+            return Err(if Instant::now() >= finish_by {
+                format!("{host} took too long to send it")
+            } else {
+                format!(
+                    "cannot reach {}: timed out",
+                    host_of(url).unwrap_or_default()
+                )
+            });
+        }
+        sent.map_err(|e| format!("cannot reach {}: {e}", host_of(url).unwrap_or_default()))?;
         let (mut status, mut len) = (0u32, 4u32);
         let mut index = 0u32;
         _ = WinHttpQueryHeaders(
-            request.0,
+            request.raw(),
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             PCWSTR::null(),
             Some(&mut status as *mut u32 as *mut _),
@@ -550,17 +645,46 @@ pub fn fetch(url: &str, timeout: Duration, max: usize) -> Result<Vec<u8>, String
         if !(200..300).contains(&status) {
             return Err(format!("the server at {host} answered HTTP {status}"));
         }
+        let final_url = query_final_url(request.raw()).unwrap_or_else(|| url.to_owned());
         let mut body = Vec::new();
         let mut buf = [0u8; 16 * 1024];
         loop {
+            let Some(left) = finish_by.checked_duration_since(Instant::now()) else {
+                return Err(format!("{host} took too long to send it"));
+            };
+            let recv_ms = (left.as_millis() as i32).clamp(1, ms);
+            _ = WinHttpSetTimeouts(request.raw(), recv_ms, recv_ms, recv_ms, recv_ms);
+            // Query first so WinHTTP returns as soon as any bytes arrive rather than waiting
+            // to fill the 16 KB buffer from a trickling server.
+            let mut available = 0u32;
+            request.arm(Instant::now() + left.min(stage));
+            let avail = WinHttpQueryDataAvailable(request.raw(), &mut available);
+            if request.disarm() {
+                return Err(if Instant::now() >= finish_by {
+                    format!("{host} took too long to send it")
+                } else {
+                    format!("cannot reach {host}: timed out")
+                });
+            }
+            if let Err(e) = avail {
+                if Instant::now() + Duration::from_millis(50) >= finish_by {
+                    return Err(format!("{host} took too long to send it"));
+                }
+                return Err(format!("network: {e}"));
+            }
+            if available == 0 {
+                break;
+            }
+            let want = (available as usize).min(buf.len()) as u32;
             let mut read = 0u32;
-            WinHttpReadData(
-                request.0,
-                buf.as_mut_ptr() as *mut _,
-                buf.len() as u32,
-                &mut read,
-            )
-            .map_err(|e| format!("network: {e}"))?;
+            if let Err(e) =
+                WinHttpReadData(request.raw(), buf.as_mut_ptr() as *mut _, want, &mut read)
+            {
+                if Instant::now() + Duration::from_millis(50) >= finish_by {
+                    return Err(format!("{host} took too long to send it"));
+                }
+                return Err(format!("network: {e}"));
+            }
             if read == 0 {
                 break;
             }
@@ -569,8 +693,143 @@ pub fn fetch(url: &str, timeout: Duration, max: usize) -> Result<Vec<u8>, String
                 return Err("that download is too large".into());
             }
         }
-        Ok(body)
+        Ok((body, final_url))
     }
+}
+
+/// Owns a WinHTTP request handle and aborts a blocked synchronous call if its armed deadline
+/// passes. WinHTTP's own receive timeouts are coarse on short windows and do not bound every
+/// phase; closing the handle from a watchdog thread cancels the blocking call immediately, and
+/// `disarm` ensures the caller never touches the handle once closed.
+struct RequestGuard {
+    raw: *mut std::ffi::c_void,
+    state: Arc<(Mutex<WatchState>, Condvar)>,
+    watchdog: Option<thread::JoinHandle<()>>,
+}
+
+struct WatchState {
+    handle: Option<usize>,
+    deadline: Option<Instant>,
+    timed_out: bool,
+    done: bool,
+}
+
+impl RequestGuard {
+    fn new(raw: *mut std::ffi::c_void) -> RequestGuard {
+        let state = Arc::new((
+            Mutex::new(WatchState {
+                handle: Some(raw as usize),
+                deadline: None,
+                timed_out: false,
+                done: false,
+            }),
+            Condvar::new(),
+        ));
+        let shared = state.clone();
+        let watchdog = thread::spawn(move || {
+            let (lock, cv) = &*shared;
+            let mut s = lock.lock().unwrap();
+            while !s.done {
+                let Some(deadline) = s.deadline else {
+                    s = cv.wait(s).unwrap();
+                    continue;
+                };
+                match deadline.checked_duration_since(Instant::now()) {
+                    Some(wait) => {
+                        let (next, _) = cv.wait_timeout(s, wait).unwrap();
+                        s = next;
+                    }
+                    None => {
+                        s.timed_out = true;
+                        s.deadline = None;
+                        let h = s.handle.take();
+                        drop(s);
+                        if let Some(h) = h {
+                            _ = unsafe { WinHttpCloseHandle(h as *mut std::ffi::c_void) };
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+        RequestGuard {
+            raw,
+            state,
+            watchdog: Some(watchdog),
+        }
+    }
+
+    fn raw(&self) -> *mut std::ffi::c_void {
+        self.raw
+    }
+
+    fn arm(&self, deadline: Instant) {
+        let (lock, cv) = &*self.state;
+        let mut s = lock.lock().unwrap();
+        s.deadline = Some(deadline);
+        cv.notify_one();
+    }
+
+    /// Disarms the watchdog before non-blocking calls; returns true if the watchdog already
+    /// closed the handle (in which case the caller must stop using `raw()`).
+    fn disarm(&self) -> bool {
+        let (lock, cv) = &*self.state;
+        let mut s = lock.lock().unwrap();
+        s.deadline = None;
+        cv.notify_one();
+        s.timed_out
+    }
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        let handle = {
+            let (lock, cv) = &*self.state;
+            let mut s = lock.lock().unwrap();
+            s.done = true;
+            s.deadline = None;
+            cv.notify_one();
+            s.handle.take()
+        };
+        if let Some(w) = self.watchdog.take() {
+            _ = w.join();
+        }
+        if let Some(h) = handle {
+            _ = unsafe { WinHttpCloseHandle(h as *mut std::ffi::c_void) };
+        }
+    }
+}
+
+/// The address WinHTTP landed on after following any redirects.
+unsafe fn query_final_url(request: *mut std::ffi::c_void) -> Option<String> {
+    let mut bytes = 0u32;
+    _ = unsafe { WinHttpQueryOption(request, WINHTTP_OPTION_URL, None, &mut bytes) };
+    if bytes < 2 {
+        return None;
+    }
+    let mut wide = vec![0u16; (bytes as usize).div_ceil(2)];
+    unsafe {
+        WinHttpQueryOption(
+            request,
+            WINHTTP_OPTION_URL,
+            Some(wide.as_mut_ptr() as *mut _),
+            &mut bytes,
+        )
+        .ok()?;
+    }
+    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    Some(String::from_utf16_lossy(&wide[..len]))
+}
+
+/// Fetches and parses the podcast feed at `url`; one without a playable episode is an error.
+/// Relative links are resolved against where the feed is now, after any redirect.
+fn load_feed(url: &str, timeout: Duration) -> Result<Feed, String> {
+    let (body, at) = get(url, timeout, FETCH_DEADLINE, MAX_FETCH)?;
+    let feed = parse_feed(&String::from_utf8_lossy(&body), &at);
+    if feed.episodes.is_empty() {
+        return Err("that feed has no playable episodes".into());
+    }
+    Ok(feed)
 }
 
 /// What a finished fetch means for the caller.
@@ -602,14 +861,7 @@ impl Fetcher {
             while let Ok(request) = ask.recv() {
                 let fetched = match request {
                     Request::Feed(url, timeout) => Fetched::Feed {
-                        result: fetch_text(&url, timeout).and_then(|text| {
-                            let feed = parse_feed(&text, &url);
-                            if feed.episodes.is_empty() {
-                                Err("that feed has no playable episodes".into())
-                            } else {
-                                Ok(feed)
-                            }
-                        }),
+                        result: load_feed(&url, timeout),
                         feed: url,
                     },
                     Request::Stations(timeout) => Fetched::Stations(
@@ -737,6 +989,22 @@ mod tests {
             "https://user:***@example.com/live"
         );
         assert_eq!(redact("https://example.com/a@b"), "https://example.com/a@b");
+        // Every reading of an address takes its server after the last '@', as browsers do, so
+        // a password with an '@' in it is hidden whole.
+        assert_eq!(
+            redact("https://user:p@ss@example.com/live"),
+            "https://user:***@example.com/live"
+        );
+        assert_eq!(
+            host_of("https://user:p@ss@example.com/live").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(host_of("http://[::1]:8080/x").as_deref(), Some("::1"));
+        assert_eq!(
+            host_of("https://example.com?x=a@b").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(url_name("https://example.com?x=/a.mp3"), "example.com");
     }
 
     const RSS: &str = r#"<?xml version="1.0"?>
@@ -851,5 +1119,202 @@ mod tests {
 <station name="Split" url="http://a.example/&#10;root&#9;music&#9;\\evil\s"/>
 </stations>"#;
         assert!(parse_stations(xml).is_empty());
+    }
+
+    /// A one-thread web server on a free local port: each request gets what `answer` makes of
+    /// its path, written as is.
+    fn serve(answer: fn(&str) -> Vec<u8>) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                _ = reader.read_line(&mut line);
+                let path = line.split(' ').nth(1).unwrap_or("/").to_owned();
+                // The rest of the request, up to its blank line.
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {}
+                _ = reader.get_mut().write_all(&answer(&path));
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn fetches_with_limits_and_says_what_went_wrong() {
+        let base = serve(|path| match path {
+            "/feed?x=1" => "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                .to_string()
+                .into_bytes(),
+            "/moved" => {
+                b"HTTP/1.1 302 Found\r\nLocation: /feed?x=1\r\nContent-Length: 0\r\n\r\n".to_vec()
+            }
+            "/big" => {
+                let body = "x".repeat(2000);
+                format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").into_bytes()
+            }
+            // Long-running podcasts list every episode with show notes: feeds of 5 to 10 MB.
+            "/long-feed" => {
+                let body = "x".repeat(10 << 20);
+                format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").into_bytes()
+            }
+            "/stall" => {
+                thread::sleep(Duration::from_secs(3));
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()
+            }
+            _ => {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            }
+        });
+        let second = Duration::from_secs(1);
+        assert_eq!(
+            fetch_text(&format!("{base}/feed?x=1"), second).as_deref(),
+            Ok("hello")
+        );
+        // Redirects are followed; a user name in the address is never sent.
+        let with_user = base.replace("http://", "http://me:secret@");
+        assert_eq!(
+            fetch_text(&format!("{with_user}/moved"), second).as_deref(),
+            Ok("hello")
+        );
+        assert_eq!(
+            fetch_text(&format!("{base}/gone"), second),
+            Err("the server at 127.0.0.1 answered HTTP 404".into())
+        );
+        assert_eq!(
+            fetch(&format!("{base}/big"), second, FETCH_DEADLINE, 1000),
+            Err("that download is too large".into())
+        );
+        assert_eq!(
+            fetch(&format!("{base}/big"), second, FETCH_DEADLINE, 2000).map(|b| b.len()),
+            Ok(2000)
+        );
+        assert_eq!(
+            fetch_text(&format!("{base}/long-feed"), second).map(|t| t.len()),
+            Ok(10 << 20)
+        );
+        let stalled = fetch_text(&format!("{base}/stall"), second).unwrap_err();
+        assert!(stalled.starts_with("cannot reach 127.0.0.1"), "{stalled}");
+        assert!(fetch_text("ftp://example.com/x", second).is_err());
+        assert!(fetch_text("not an address", second).is_err());
+    }
+
+    #[test]
+    fn resolves_links_against_the_feeds_path() {
+        let cases = [
+            (
+                "https://example.com",
+                "ep1.mp3",
+                "https://example.com/ep1.mp3",
+            ),
+            (
+                "https://example.com?x=1",
+                "/a.mp3",
+                "https://example.com/a.mp3",
+            ),
+            (
+                "https://example.com?x=1",
+                "a.mp3",
+                "https://example.com/a.mp3",
+            ),
+            (
+                "https://example.com/feeds/show.xml?from=a/b#c/d",
+                "ep1.mp3",
+                "https://example.com/feeds/ep1.mp3",
+            ),
+            (
+                "https://example.com/feeds/",
+                "ep1.mp3",
+                "https://example.com/feeds/ep1.mp3",
+            ),
+            (
+                "https://example.com/feeds/show.xml",
+                "/a.mp3",
+                "https://example.com/a.mp3",
+            ),
+            (
+                "https://example.com/f.xml",
+                "//cdn.example/a.mp3",
+                "https://cdn.example/a.mp3",
+            ),
+            (
+                "https://example.com/f.xml",
+                "http://other.example/a.mp3",
+                "http://other.example/a.mp3",
+            ),
+        ];
+        for (base, href, want) in cases {
+            assert_eq!(resolve(base, href), want, "{href} in {base}");
+        }
+    }
+
+    /// A feed that moved: its relative links are under where it is now, not where it was.
+    #[test]
+    fn relative_links_follow_the_feeds_redirect() {
+        let base = serve(|path| match path {
+            "/old/feed.xml" => {
+                b"HTTP/1.1 301 Moved\r\nLocation: /new/feed.xml\r\nContent-Length: 0\r\n\r\n"
+                    .to_vec()
+            }
+            "/new/feed.xml" => {
+                let body = "<rss><channel><title>Moved</title><item><enclosure url=\"ep1.mp3\"/></item></channel></rss>";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            }
+            _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        });
+        let feed = load_feed(&format!("{base}/old/feed.xml"), Duration::from_secs(5)).unwrap();
+        assert_eq!(feed.episodes[0].url, format!("{base}/new/ep1.mp3"));
+    }
+
+    /// A directory as big as a fetch may be parses in linear time, duplicates still dropped.
+    #[test]
+    fn a_big_directory_parses_quickly() {
+        let stations: String = (0..150_000)
+            .map(|i| format!("<station name=\"S{i}\" url=\"http://a.example/{i}\"/>\n"))
+            .collect();
+        let xml = format!(
+            "<stations>{stations}<station name=\"Again\" url=\"http://a.example/7\"/></stations>"
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(parse_stations(&xml).len(), 150_000);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A server sending a byte just inside every read timeout must not hold the one fetch
+    /// thread for hours: the whole fetch has a deadline.
+    #[test]
+    fn a_trickling_server_is_given_up_on() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/feed", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            _ = socket.read(&mut [0; 1024]);
+            _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n");
+            for _ in 0..8000 / 300 {
+                thread::sleep(Duration::from_millis(300));
+                if socket.write_all(b"x").is_err() {
+                    break;
+                }
+            }
+        });
+        let started = std::time::Instant::now();
+        let result = fetch(
+            &url,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            1 << 20,
+        );
+        assert!(started.elapsed() < Duration::from_secs(4), "{result:?}");
+        assert_eq!(result, Err("127.0.0.1 took too long to send it".into()));
     }
 }

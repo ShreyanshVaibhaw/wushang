@@ -27,6 +27,9 @@ const ZIP_SUFFIX: &str = "-windows-x64.zip";
 const MSI_SUFFIX: &str = "-windows-x64.msi";
 /// Largest download accepted; a release is about 15 MB.
 const MAX_DOWNLOAD: usize = 200 << 20;
+/// How long the download may take in all: 200 MB at about 1 Mbit/s. It runs on a thread of
+/// its own, so a slow one holds up nothing else.
+const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 /// The installer msiexec runs once this process has saved and exited.
 static INSTALL: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -157,8 +160,13 @@ fn save(release: &Release) -> Result<Saved, String> {
             ZIP_SUFFIX,
         ),
     };
-    let bytes = net::fetch(url, Duration::from_secs(60), MAX_DOWNLOAD)
-        .map_err(|e| format!("Can't download the update: {e}"))?;
+    let bytes = net::fetch(
+        url,
+        Duration::from_secs(60),
+        DOWNLOAD_DEADLINE,
+        MAX_DOWNLOAD,
+    )
+    .map_err(|e| format!("Can't download the update: {e}"))?;
     fs::create_dir_all(&dir).map_err(|e| format!("Can't save the update: {e}"))?;
     // Named from the version, which is only digits and dots, never from the address.
     let path = dir.join(format!("wushang-{}{suffix}", release.version));
