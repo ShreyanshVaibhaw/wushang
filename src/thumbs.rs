@@ -256,7 +256,9 @@ fn scale_cover(mut frame: ff::frame::Video, width: u32, height: u32) -> Option<T
     .ok()?;
     // swscale's YUV matrix is indexed by AVColorSpace. Untagged HD video is almost always BT.709.
     let space = match frame.color_space() {
-        ff::color::Space::Unspecified if sh >= 720 => ffi::AVColorSpace::AVCOL_SPC_BT709,
+        ff::color::Space::Unspecified if sw >= 1280 || sh > 576 => {
+            ffi::AVColorSpace::AVCOL_SPC_BT709
+        }
         s => s.into(),
     };
     unsafe {

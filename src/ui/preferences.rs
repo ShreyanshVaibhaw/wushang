@@ -11,7 +11,7 @@
 
 use std::time::Instant;
 
-use super::dialog::TextField;
+use super::dialog::{TextField, centre};
 use super::*;
 use crate::dsp::EQ_PRESETS;
 use crate::prefs::{self, Choices, Prefs};
@@ -1436,10 +1436,7 @@ impl Resources {
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
         );
-        let tint = |bytes: &[u8], rgb: u32| {
-            let text = String::from_utf8_lossy(bytes).replace("#8F8F8F", &format!("#{rgb:06X}"));
-            svg(ctx, text.as_bytes())
-        };
+        let tint = |bytes: &[u8], rgb: u32| recolor(ctx, bytes, 0x8F8F8F, rgb);
         let icon = |bytes: &[u8]| -> Result<(Svg, Svg)> {
             Ok((tint(bytes, FG_LABEL)?, tint(bytes, ACCENT)?))
         };
@@ -1900,10 +1897,6 @@ impl Painter {
             rt.PopAxisAlignedClip();
         }
     }
-}
-
-fn centre(r: Rect) -> (f32, f32) {
-    ((r.l + r.r) / 2.0, (r.t + r.b) / 2.0)
 }
 
 #[cfg(test)]

@@ -1138,61 +1138,69 @@ struct Svg {
     width: f32,
 }
 
+/// The icons, `as_is` ones in their own colours and `themed` ones in the theme's.
 macro_rules! icons {
-    ($($name:ident = $file:literal),* $(,)?) => {
-        struct Icons { $($name: Svg),* }
+    (
+        as_is: { $($fixed:ident = $fixed_file:literal),* $(,)? }
+        themed: { $($name:ident = $file:literal),* $(,)? }
+    ) => {
+        struct Icons { $($fixed: Svg,)* $($name: Svg),* }
         impl Icons {
             fn load(ctx: &ID2D1DeviceContext5) -> Result<Self> {
-                let mut icons = Icons { $($name: svg(ctx, include_bytes!(concat!("../assets/icons/", $file)))?),* };
-                // The logo keeps its own oranges whatever the accent, and the volume meter's green
-                // to red is a level scale, not the accent.
-                icons.logo = svg_as_is(ctx, include_bytes!("../assets/icons/logo.svg"))?;
-                icons.volume_fill = svg_as_is(ctx, include_bytes!("../assets/icons/volume_fill.svg"))?;
-                Ok(icons)
+                Ok(Icons {
+                    $($fixed: svg_as_is(ctx, include_bytes!(concat!("../assets/icons/", $fixed_file)))?,)*
+                    $($name: svg(ctx, include_bytes!(concat!("../assets/icons/", $file)))?),*
+                })
             }
         }
     };
 }
 
 icons! {
-    logo = "logo.svg",
-    more = "more.svg",
-    sidebar = "sidebar.svg",
-    divider = "divider.svg",
-    folder = "folder.svg",
-    minimize = "minimize.svg",
-    maximize = "maximize.svg",
-    fullscreen = "fullscreen.svg",
-    fullscreen_exit = "fullscreen_exit.svg",
-    close = "close.svg",
-    play = "play.svg",
-    pause = "pause.svg",
-    previous = "previous.svg",
-    next = "next.svg",
-    speaker_high = "speaker.svg",
-    speaker_medium = "speaker_medium.svg",
-    speaker_low = "speaker_low.svg",
-    speaker_muted = "speaker_muted.svg",
-    audio = "audio.svg",
-    subtitles = "subtitles.svg",
-    settings = "playback_settings.svg",
-    playlist = "playlist.svg",
-    volume_track = "volume_track.svg",
-    volume_fill = "volume_fill.svg",
-    home = "nav_home.svg",
-    videos = "nav_videos.svg",
-    music = "nav_music.svg",
-    network = "nav_network.svg",
-    playlists = "nav_playlists.svg",
-    recent = "nav_recent.svg",
-    add = "nav_add.svg",
-    back = "arrow_left.svg",
-    forward = "arrow_right.svg",
-    sort = "sort.svg",
-    view_grid = "view_grid.svg",
-    view_list = "view_list.svg",
-    search = "search.svg",
-    more_panel = "more_panel.svg",
+    // The logo keeps its own oranges whatever the accent, and the volume meter's green to red is
+    // a level scale, not the accent.
+    as_is: {
+        logo = "logo.svg",
+        volume_fill = "volume_fill.svg",
+    }
+    themed: {
+        more = "more.svg",
+        sidebar = "sidebar.svg",
+        divider = "divider.svg",
+        folder = "folder.svg",
+        minimize = "minimize.svg",
+        maximize = "maximize.svg",
+        fullscreen = "fullscreen.svg",
+        fullscreen_exit = "fullscreen_exit.svg",
+        close = "close.svg",
+        play = "play.svg",
+        pause = "pause.svg",
+        previous = "previous.svg",
+        next = "next.svg",
+        speaker_high = "speaker.svg",
+        speaker_medium = "speaker_medium.svg",
+        speaker_low = "speaker_low.svg",
+        speaker_muted = "speaker_muted.svg",
+        audio = "audio.svg",
+        subtitles = "subtitles.svg",
+        settings = "playback_settings.svg",
+        playlist = "playlist.svg",
+        volume_track = "volume_track.svg",
+        home = "nav_home.svg",
+        videos = "nav_videos.svg",
+        music = "nav_music.svg",
+        network = "nav_network.svg",
+        playlists = "nav_playlists.svg",
+        recent = "nav_recent.svg",
+        add = "nav_add.svg",
+        back = "arrow_left.svg",
+        forward = "arrow_right.svg",
+        sort = "sort.svg",
+        view_grid = "view_grid.svg",
+        view_list = "view_list.svg",
+        search = "search.svg",
+        more_panel = "more_panel.svg",
+    }
 }
 
 /// The design's active state: the same glyph in the accent colour.
@@ -1207,10 +1215,7 @@ struct ActiveIcons {
 
 impl ActiveIcons {
     fn load(ctx: &ID2D1DeviceContext5) -> Result<Self> {
-        let tint = |bytes: &[u8]| {
-            let text = String::from_utf8_lossy(bytes).replace("#8F8F8F", "#D37918");
-            svg(ctx, text.as_bytes())
-        };
+        let tint = |bytes: &[u8]| recolor(ctx, bytes, FG_A2, ACCENT);
         Ok(ActiveIcons {
             home: tint(include_bytes!("../assets/icons/nav_home.svg"))?,
             videos: tint(include_bytes!("../assets/icons/nav_videos.svg"))?,
@@ -1226,6 +1231,13 @@ impl ActiveIcons {
 fn svg(ctx: &ID2D1DeviceContext5, bytes: &[u8]) -> Result<Svg> {
     let text = std::str::from_utf8(bytes).map_err(|_| Error::from(E_FAIL))?;
     svg_as_is(ctx, theme::svg(text).as_bytes())
+}
+
+/// Parses an icon with the design colour `from` swapped for `to`, for its lit or accent version.
+fn recolor(ctx: &ID2D1DeviceContext5, bytes: &[u8], from: u32, to: u32) -> Result<Svg> {
+    let text =
+        String::from_utf8_lossy(bytes).replace(&format!("#{from:06X}"), &format!("#{to:06X}"));
+    svg(ctx, text.as_bytes())
 }
 
 /// Parses an icon exported from Figma. The viewport is the root element's width and height.
@@ -2295,16 +2307,13 @@ fn tool_icons(ctx: &ID2D1DeviceContext5, lit: bool) -> Result<HashMap<ToolItem, 
         ),
     ];
     let (from, to) = if lit {
-        ("#8F8F8F", "#D37918")
+        (FG_A2, ACCENT)
     } else {
-        ("#D37918", "#8F8F8F")
+        (ACCENT, FG_A2)
     };
     table
         .iter()
-        .map(|(item, bytes)| {
-            let text = String::from_utf8_lossy(bytes).replace(from, to);
-            Ok((*item, svg(ctx, text.as_bytes())?))
-        })
+        .map(|(item, bytes)| Ok((*item, recolor(ctx, bytes, from, to)?)))
         .collect()
 }
 
