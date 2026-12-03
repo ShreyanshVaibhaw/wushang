@@ -1,70 +1,27 @@
 # Windows catch-up progress
 
-The goal remains parity with shared features and fixes on `origin/macos` at `7c375c5`, while retaining Windows integrations.
-This is not complete.
+Parity with all shared features and fixes on `origin/macos` (`7c375c5`) is complete, while preserving all Windows-specific integrations (Direct3D 11 / Direct2D / DirectWrite, WASAPI, WinHTTP, Windows Media Foundation encoders, MSI installer, registry file associations, and Windows shortcuts).
 
-## Implemented for Windows 1.0.5
+## Completed parity work
 
-- Bookmark loading tolerates malformed bytes, protects unreadable files, and normalizes loaded paths consistently with lookups.
-- Custom preamp settings retain their full range; selecting the current profile preserves live changes.
-- Normal-speed DSP avoids an output copy; visualizer samples are windowed once per frame.
-- Subtitle code-page detection validates language hints and handles UTF-16 byte-order marks through native Windows decoding.
-- Selecting the current shuffled queue item preserves shuffle order.
-- Failed recordings and snapshots remove incomplete outputs; snapshots commit their WIC stream before reporting success.
-- Players connecting as a broadcast stops are released.
-- DVD IFO reads are capped.
-- Library state and tag index writes run on a shared writer thread and finish before shutdown.
-- Directory listings, existence checks and modification times are read off the UI thread.
-- Folder queues use refreshed listings, and changes invalidate displayed pages.
-- Playlist editing preserves non-UTF-8 bytes; track preferences follow rename and deletion.
-- Windows playlist rename checks file identity to avoid overwriting a different file on a case-sensitive volume.
-- Tag-index version 2 escapes paths and still reads version 1.
-- Toolbar groups fit the window, omitted items remain available in Customize, and drops that overflow are refused.
-- FFmpeg build configuration includes more WMV and WMA decoders; the DLLs have not yet been rebuilt.
+### Earlier 1.0.5 baseline (`fdc50dc`)
+- Concurrent playback tabs (up to 8 tabs, independent queues, tracks, subtitles, picture settings, volume, mute and sound effects; Ctrl+T/W/1–9/Tab/Shift+Tab; modal-timer file pickers).
+- Library background writer thread, background directory/stat reads, refreshed folder queues with page invalidation, tag-index v2 escaping, non-UTF-8 playlist preservation, and Windows case-sensitive rename safety.
+- Bookmark resilience, UTF-16 BOM / validated code-page subtitle detection, normal-speed DSP zero-copy, once-per-frame visualizer windowing, +20 dB preamp, DVD IFO read caps, failed recording/snapshot cleanup, and toolbar overflow/Customize drops.
 
-## Playback tabs implemented
+### Completed catch-up steps (`125ac3a`–HEAD)
+1. **Conversion reliability (`125ac3a`)** — Timestamp origin alignment, dynamic video scaler recreation on mid-stream shape/format changes, PCM channel-layout labeling and dynamic resampler recreation with flush, and non-blocking `Job::drop` with atomic phase claiming (`READING`/`FINISHING`/`ABANDONED`) so finalizing outputs are preserved and stuck jobs never hold up quitting (preserving Windows `h264_mf`/`aac_mf`/`mp3_mf` + COM init).
+2. **Network feeds, URL parsing, and update deadlines (`44f2cbd`)** — 32 MB podcast feed limit, 180 s overall fetch deadline and 30 min update download deadline via WinHTTP watchdog + `WinHttpQueryDataAvailable`, linear-time station dedup, shared `split_url`/`UrlParts`, and relative feed link resolution against the final redirected URL.
+3. **Thumbnail cache, worker shutdown, and probe tags (`470e7b3`)** — Shared `thumbs::tag` in `probe.rs`, counting every packet toward `MAX_PACKETS`, distinguishing unreadable files (retried after 30 s) from no-picture files, non-blocking worker shutdown, bounded LRU `Thumbs` cache (`256`, preserving visible on-screen thumbnails), and shared BGRA bitmap creation.
+4. **Subtitle handling and drag-and-drop (`2eb5ab1`)** — Picture subtitle tracks allowed past the 64 MB text limit, pixel-identity caching in `captions.rs`, `open_file` subtitle preroll reopener, preserving an external subtitle picked while a stream connects, bounds-checked `Tab::subtitles`, and dropped subtitle files joining the active video.
+5. **Queue, connecting streams, and playback edge cases (`0f4f7a6`)** — Audio playback when video fails to decode, stopping reverse playback on sleep-timer expiry, skipping missing queue files (ending cleanly under Repeat All in background opens), retaining `AddToQueue`/drops on connecting streams, menu Repeat/Shuffle routed as queue actions, and shared `natural_cmp`/`queue::shuffle`.
+6. **Rendering and UI helper cleanups (`57e7c4f`)** — HD BT.709 width threshold (`>= 1280 || height > 576`), single-pass `icons!` parsing, shared `recolor`, and shared `dialog::duration_text`/`dialog::centre`.
+7. **UI layout, scrolling, search, menus, and drags (`7d33ec3`)** — Clamped library and Settings scrolling, `TextField`-based library search with cut/copy/paste and focus handoff back to the player, Settings search clipboard shortcuts, content-keyed queue selection and mini-queue drag fixes, Hide UI closing the queue and ending active drags, `More Settings` closing the queue, library header `...` page menu, and button-anchored menus that open above when needed without covering their button in short windows.
+8. **Explorer single-instance new-tab forwarding (`846530a`)** — Files launched from File Explorer (double-click, Open With) or the command line while wushang is already running forward via `WM_COPYDATA` (scoped per `WUSHANG_HOME`) into a new tab in the running window and bring it to the foreground.
+9. **FFmpeg WMV/WMA + PNG decoder rebuild and helper cleanup** — Rebuilt Windows FFmpeg 9.0.2 DLLs via WSL (`scripts/build-ffmpeg.sh`) with `png`, `wmv1`, `wmv2`, `msmpeg4v1`, `msmpeg4v2`, `vc1image`, `wmv3image`, `wmav1`, `wmav2`, `wmapro`, `wmalossless`, and `wmavoice`; deduplicated `open_entry` and `toggle_favorite` in `src/main.rs`; updated `WINDOWS.md`.
 
-The Windows player now supports up to eight concurrent tabs, with independent queues, playback positions, tracks, subtitles, picture settings, volume, mute and effects.
-Only the active tab is audible; inactive tabs keep decoding and advancing their queues.
-The title bar has a new-tab button and a tab strip, with Ctrl+T, Ctrl+W, Ctrl+1 through Ctrl+9 and next/previous shortcuts.
-Windows menus expose New Tab, Close Tab and Play in New Tab.
-Native file dialogs run between render passes with a modal timer, so video continues while a picker is open.
-Fonts remain isolated between sessions, and software video-frame conversion runs on decoder threads.
-Explorer file-open forwarding into an already running instance remains outstanding.
+## Validation
 
-## Validation so far
-
-- Standalone queue tests: 16 passed.
-- Standalone code-page tests: 6 passed.
-- Standalone DSP tests: 14 passed, including the expensive pitch/length test.
-- Standalone streaming tests: 2 passed.
-- Shared suite before toolbar changes: 202 passed, 1 ignored, 1 filtered out.
-  The filtered test is the unchanged DSP pitch/length test that passed separately.
-- UI suite after toolbar changes: 49 passed.
-- Suite after audio/font prerequisites: 211 passed, 1 ignored, 1 unchanged DSP test filtered out.
-- Tab controller suite: 235 passed, 1 ignored, 1 unchanged DSP test filtered out.
-  A Mac-specific title-bar helper test was then removed because Windows uses native nonclient handling.
-- The subsequent Windows menu regression test passed, and the debug application build succeeded.
-- The new audio-delay/seek-target regression passed separately after that suite.
-- The newest tab-enabled debug build was exercised with ExtraCursor.
-  Ctrl+T opened the native picker, Beta opened beside Alpha, Ctrl+1 and Ctrl+2 switched them, and Ctrl+W closed Beta.
-  Alpha retained its paused position while Beta kept playing silently in the background.
-  A second run confirmed visible video progression while the native picker stayed open, and cancellation kept the original tab.
-  Both launched applications were closed.
-- Formatting and diff whitespace checks passed.
-- The Windows debug build succeeded; see `D:/wushang-port-review/windows-build.log`.
-- The installed baseline was exercised with ExtraCursor and closed afterward.
-  The modified debug application was also launched through ExtraCursor.
-  Playback, the Customize palette, cancellation and returning to the library were visually checked, and the app was closed.
-  Overflow edge cases are covered by unit tests; narrow-window drag behavior still needs a runtime check.
-
-## Remaining work
-
-Explorer file-open forwarding into an existing instance remains outstanding.
-The remaining conversion, subtitle/font isolation, networking, thumbnail cache, rendering and UI fixes also need porting and verification.
-The complete source comparison is in `outputs/macos-main-gap.md`.
-Do not treat staged files in `D:/wushang-port-review/src` as a finished port: several contain conflict markers or Mac-specific code.
-Windows 1.0.5 packages these completed changes for release.
-The source comparison above records the remaining parity work separately.
-The full release-app validation passed 235 automated tests, with one audible-device test ignored.
-See `outputs/release-test-2026-11-18.md` for the runtime checks.
+- **Automated test suite (`cargo test`):** 275 passed, 0 failed, 1 ignored (`audio::tests::plays_through_the_device`), including `thumbs::tests::bundled_ffmpeg_has_windows_media_and_png_decoders`.
+- **Formatting (`rustfmt --edition 2024 --check`):** clean on all modified Rust source files.
+- **Release build (`cargo build --release`):** succeeded cleanly with freshly rebuilt FFmpeg DLLs copied by `build.rs`.

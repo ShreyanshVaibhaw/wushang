@@ -196,6 +196,7 @@ Each tab keeps its own queue, position, audio and subtitle tracks, picture setti
 
 Ctrl+T, the title bar's + button, or "Open in New Tab..." in the menu opens a file picker for a new tab.
 A library file or stream also has "Play in New Tab" in its context menu.
+Opening a file from File Explorer (a double-click, Open With, or launching `wushang.exe <file>`) while wushang is already running forwards it into a new tab in the existing window and brings it to the front, so what is already playing continues; several files passed together share one tab, queued in order.
 When two or more tabs are open, they replace the centered file title.
 Click a tab, use Ctrl+Tab or Ctrl+Shift+Tab, or use Ctrl+1 through Ctrl+8 to switch.
 Ctrl+9 selects the last tab.
