@@ -15,7 +15,7 @@ $stage = Join-Path $meta.target_directory "package\wushang-$version"
 $zip = Join-Path $meta.target_directory "wushang-$version-windows-x64.zip"
 $msi = Join-Path $meta.target_directory "wushang-$version-windows-x64.msi"
 $wix = (Get-Command wix -ErrorAction SilentlyContinue).Source
-if (-not $wix) { $wix = Join-Path $env:USERPROFILE '.dotnet	ools\wix.exe' }
+if (-not $wix) { $wix = Join-Path $env:USERPROFILE '.dotnet\tools\wix.exe' }
 if (-not (Test-Path $wix)) { throw 'WiX not found: dotnet tool install --global wix --version 6.0.2' }
 
 # Build here, with the user folder cut out of the source paths Rust embeds for panics (the
