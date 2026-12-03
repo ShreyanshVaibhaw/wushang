@@ -495,7 +495,6 @@ Some of these are marked with a `ponytail:` comment in the code, along with the 
 - A reconnected stream must keep its track order; one that comes back with different tracks plays them wrongly.
 - A video stream that fails its first 60 packets counts as undecodable, and playback goes on with audio only.
 - A camera or capture card whose name has a colon in it can't be opened, because FFmpeg's AVFoundation input reads the colon as the end of the name.
-- Thumbnails stay in memory for the whole run, about 350 KB each.
 - https and HLS go through Secure Transport, which stops at TLS 1.2, so a server that only speaks TLS 1.3 can't be opened by the release build.
 - The app is Apple Silicon only, and signed ad hoc rather than with a Developer ID, so it isn't notarized.
 
@@ -508,7 +507,6 @@ The macOS app has the same features and interface; these behave differently, mos
   ⌘M is the mini player, as Ctrl+M was, so Minimize in the Window menu has no shortcut.
 - Fullscreen is macOS's own, in a Space of its own with an animation, instead of a borderless window over the taskbar; the menu bar and the Dock hide while it is on.
 - macOS's title bar and window buttons are hidden under the design's own, and a double-click on the title bar does what System Settings says.
-- The video keeps playing while a file or folder picker is open; on Windows it paused on screen.
 - Folders are the Mac's: `~/Library/Application Support/wushang` for the library and settings, and `~/Movies`, `~/Music`, `~/Pictures`, `~/Desktop` and `~/Downloads` in place of Windows' Videos, Music, Pictures, Desktop and Downloads.
   The window's place is kept in points from the main screen's top-left corner, and one from a Windows `settings.txt` copied over is ignored when it is off every screen; a Windows `tags.txt` is read again because its timestamps differ.
 - Updates come as a disk image in `~/Downloads` to drag over the old copy; there is no installer.
@@ -521,7 +519,6 @@ The macOS app has the same features and interface; these behave differently, mos
 - The subtitle fonts offer Helvetica Neue and Menlo where Windows offers Segoe UI and Consolas.
 - Streaming to other devices may bring up macOS's local network prompt instead of the Windows firewall's.
 - Starting hidden is `open -j`, which stands for Windows' "Run: Minimized" shortcuts.
-- Tabs, for several files playing at once, are on macOS only so far; the Windows version plays one file at a time.
 
 ## Licence
 
