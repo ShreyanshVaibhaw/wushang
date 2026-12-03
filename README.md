@@ -57,8 +57,7 @@ Opening media from File Explorer (Windows) or Finder, Open With, or the Dock (ma
 - **Expanded Windows codec coverage:** Rebuilt Windows FFmpeg 9.0.2 DLLs now include WMV 7/8 (`wmv1`, `wmv2`), MS-MPEG-4 v1/v2, `vc1image`, `wmv3image`, WMA 1/2/Pro/Lossless/Voice, and PNG album cover art decoding.
 - **Full Windows/macOS feature parity:** Brings conversion reliability and non-blocking quit cleanup, 32 MB podcast feeds and WinHTTP fetch/update deadlines, bounded LRU thumbnail caching, picture subtitle and dropped-subtitle support, missing-file queue skipping, and clamped scrolling / `TextField` search / button-anchored menus to Windows.
 
-See the [1.0.6 release notes](https://github.com/ShreyanshVaibhaw/wushang/releases/tag/v1.0.6) for the full Windows release list and checksums.
-(For macOS downloads, see [release 1.0.4](https://github.com/ShreyanshVaibhaw/wushang/releases/tag/v1.0.4) or build from the [`macos`](https://github.com/ShreyanshVaibhaw/wushang/tree/macos) branch.)
+See the [1.0.6 release notes](https://github.com/ShreyanshVaibhaw/wushang/releases/tag/v1.0.6) for the full Windows and macOS release list and checksums.
 
 ## Build from source
 
