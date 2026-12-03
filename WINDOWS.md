@@ -69,7 +69,7 @@ Esc or the folder name in the player's title bar goes back to the library, and t
 
 In the player, the sidebar button opens the design's overlay panel over the video: a rail of section icons and a compact list of the same library, with history, breadcrumb and sort.
 Clicking a file there plays it with the panel still open; a click on the video or Esc closes it, and the arrow button at its top right opens the full library page.
-Dropping a file on the window plays it, or adds it to the playlist on screen.
+Dropping a file on the window plays it, adds it to the playlist on screen, or—if it is a subtitle file—loads it onto the video playing (or a stream still connecting).
 "Create playlist" and the header's + open the New Playlist dialog from the design: a name, an optional thumbnail picture, and files picked or dropped on the window.
 On a playlist's page the header's + adds files to it.
 Playlists are standard M3U files.
@@ -144,7 +144,12 @@ Switching tracks and seeking land on the exact moment: the decoders read from th
 | Esc | Close a menu, panel or dialog, leave fullscreen, or go to the library |
 | Backspace | Back, in the library |
 | S / P / N | Stop, previous file, next file |
-| Ctrl+O / Ctrl+F | Open files / open a folder |
+| Shift+S / R | Take snapshot / start or stop recording |
+| Ctrl+O / Ctrl+F / Ctrl+D | Open files / open a folder / open a DVD or Blu-ray folder |
+| Ctrl+N / Ctrl+R | Open a network stream / convert the open file to MP4 |
+| Ctrl+T / Ctrl+W | Open files in a new tab / close the current tab |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Ctrl+1 to Ctrl+8 / Ctrl+9 | Select that tab / select the last tab |
 | Ctrl+P | Settings |
 | Ctrl+\ | Hide the controls until the mouse moves |
 | Ctrl+M | Mini player, and back |
@@ -313,7 +318,7 @@ SRC=/mnt/d/tools/src/ffmpeg-9.0.2 DAV1D_SRC=/mnt/d/tools/src/dav1d-1.5.4 \
   PREFIX=/mnt/d/tools/ffmpeg-9.0.2-wushang bash scripts/build-ffmpeg.sh
 ```
 
-It builds the file protocol and the network ones a player opens (http, https, tcp, udp, rtp, with TLS from Windows' Schannel), `concat` for a DVD's VOB files, `bluray` for Blu-rays through libbluray (LGPL, linked into `avformat-63.dll`, 282 KB), 36 demuxers (HLS and RTSP among them), 20 parsers, 51 decoders (raw video among them, for capture devices) and the D3D11VA hwaccels, plus libswresample and libswscale.
+It builds the file protocol and the network ones a player opens (http, https, tcp, udp, rtp, with TLS from Windows' Schannel), `concat` for a DVD's VOB files, `bluray` for Blu-rays through libbluray (LGPL, linked into `avformat-63.dll`, 282 KB), 36 demuxers (HLS and RTSP among them), 20 parsers, 62 decoders (including raw video for capture devices, WMV 7/8/9, MS-MPEG-4 v1/v2/v3, WMA 1/2/Pro/Lossless/Voice, and PNG for cover art) and the D3D11VA hwaccels, plus libswresample and libswscale.
 For recording and converting it adds 9 muxers (Matroska, MP4 and MPEG-TS among them), every bitstream filter, and Media Foundation's H.264, HEVC, AAC and MP3 encoders, which come with Windows.
 The DirectShow and GDI capture devices are in a sixth DLL, `avdevice-63.dll` (89 KB).
 The subtitle decoders (SRT, ASS/SSA, WebVTT, MP4 text, MicroDVD, SubViewer, SAMI, DVD, DVB and PGS) and their file demuxers add 78 KB.
@@ -494,9 +499,6 @@ Each of these is marked with a `ponytail:` comment in the code, along with the u
 - A recording or network stream of an RTSP or UDP stream ends where that stream drops and reconnects.
 - A reconnected stream must keep its track order; one that comes back with different tracks plays them wrongly.
 - A video stream that fails its first 60 packets counts as undecodable, and playback goes on with audio only.
-- Thumbnails stay in memory for the whole run, about 350 KB each.
-- Opening a file from Explorer does not forward it to a tab in an already running copy.
-- The Windows 1.0.5 downloads do not include the extra WMV and WMA decoders enabled in the current FFmpeg build script.
 
 ## Licence
 

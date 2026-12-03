@@ -49,17 +49,16 @@ Updates keep your library, settings, and playback history.
 | Select tab 1 to 8 / last tab | `Ctrl+1` to `Ctrl+8` / `Ctrl+9` | `⌘1` to `⌘8` / `⌘9` |
 | Toggle mini player | `Ctrl+M` | `⌘M` |
 
-On macOS, opening media from Finder, Open With, or the Dock while wushang is running opens a new tab.
-On Windows, use **Play in New Tab** inside the app; Explorer does not forward files to a running copy.
+Opening media from File Explorer (Windows) or Finder, Open With, or the Dock (macOS) while wushang is running opens it in a new tab in the existing window so whatever is already playing continues; several files opened together share one tab, queued in order.
 
-## What changed in 1.0.5
+## What changed in 1.0.6
 
-- Both apps now have playback tabs and keep video playing while the file picker is open.
-- Library scans and saved-state writes run off the UI thread, and Customize shows the controls that don't fit in the current window.
-- Windows improves UTF-16 subtitle detection, keeps attached fonts separate between playback sessions, and fixes audio delay affecting seek and resume positions.
-- macOS skips unreadable queue entries, accepts dropped subtitle files, improves conversion sync and cleanup, and supports input methods in library search.
+- **Windows Explorer new-tab forwarding:** Double-clicking a file in File Explorer, using Open With, or launching `wushang.exe <file>` while wushang is already running opens it in a new tab in the existing window and brings it to the front.
+- **Expanded Windows codec coverage:** Rebuilt Windows FFmpeg 9.0.2 DLLs now include WMV 7/8 (`wmv1`, `wmv2`), MS-MPEG-4 v1/v2, `vc1image`, `wmv3image`, WMA 1/2/Pro/Lossless/Voice, and PNG album cover art decoding.
+- **Full Windows/macOS feature parity:** Brings conversion reliability and non-blocking quit cleanup, 32 MB podcast feeds and WinHTTP fetch/update deadlines, bounded LRU thumbnail caching, picture subtitle and dropped-subtitle support, missing-file queue skipping, and clamped scrolling / `TextField` search / button-anchored menus to Windows.
 
-See the [1.0.5 release notes](https://github.com/ShreyanshVaibhaw/wushang/releases/tag/v1.0.5) for the full list and platform-specific limits.
+See the [1.0.6 release notes](https://github.com/ShreyanshVaibhaw/wushang/releases/tag/v1.0.6) for the full Windows release list and checksums.
+(For macOS downloads, see [release 1.0.4](https://github.com/ShreyanshVaibhaw/wushang/releases/tag/v1.0.4) or build from the [`macos`](https://github.com/ShreyanshVaibhaw/wushang/tree/macos) branch.)
 
 ## Build from source
 
