@@ -129,6 +129,12 @@ pub enum MenuAction {
     AddAudioTo(PathBuf),
     /// Takes a saved stream or podcast off the Network page.
     ForgetAddress(NetKind, String),
+    /// Disconnects a connected Google Drive account and clears its saved tokens.
+    DisconnectCloud(String),
+    /// Opens a cloud media item in the user's web browser.
+    OpenInBrowser(String),
+    /// Opens the Connect Google Drive dialog.
+    ConnectGoogleDrive,
     /// The properties of a file or folder.
     Properties(PathBuf),
     MarkWatched(PathBuf),
@@ -1089,6 +1095,9 @@ pub fn entry_menu(
         _ => None,
     };
     match entry {
+        Entry::Media { path, .. } if crate::cloud::is_cloud_path(path) => {
+            Some((Kind::File, cloud_file_menu(path, playlists, within)))
+        }
         Entry::Media { path, .. } if is_address(path) => {
             let saved = *place == Place::Network;
             Some((Kind::File, stream_menu(path, playlists, saved)))
@@ -1122,6 +1131,28 @@ pub fn place_menu(
                 vec![Item::new("Remove Podcast", forget).icon(Icon::Delete)],
             ))
         }
+        Place::Cloud => Some((
+            Kind::Folder,
+            vec![
+                Item::new("Connect Google Drive", MenuAction::ConnectGoogleDrive).icon(Icon::Add),
+                Item::new("Resync", MenuAction::Resync).icon(Icon::Resync),
+            ],
+        )),
+        Place::CloudAccount(id) => Some((
+            Kind::Folder,
+            vec![
+                Item::new("Resync", MenuAction::Resync).icon(Icon::Resync),
+                Item::new(
+                    "Disconnect Account",
+                    MenuAction::DisconnectCloud(id.clone()),
+                )
+                .icon(Icon::Delete),
+            ],
+        )),
+        Place::CloudDrive { .. } => Some((
+            Kind::Folder,
+            vec![Item::new("Resync", MenuAction::Resync).icon(Icon::Resync)],
+        )),
         Place::Folder(..) | Place::Videos | Place::Music => {
             Some((Kind::Folder, folder_menu(place, tracks)))
         }
@@ -1146,6 +1177,27 @@ fn add_to_playlist(path: &Path, playlists: &[String]) -> Vec<Item> {
     }
     add.push(Item::new("New Playlist...", MenuAction::NewPlaylist(one())));
     add
+}
+
+/// A Google Drive media entry: supports Play, Watched, Favorite, Queue, Playlists, and opening
+/// in the web browser.
+fn cloud_file_menu(path: &Path, playlists: &[String], within: Option<&str>) -> Vec<Item> {
+    let one = || vec![path.to_owned()];
+    let mut items = vec![
+        Item::new("Play", MenuAction::Play(path.to_owned())).icon(Icon::Play),
+        Item::new("Mark as Watched", MenuAction::MarkWatched(path.to_owned())).icon(Icon::Watched),
+        Item::new("Favorite", MenuAction::Favorite(path.to_owned())).icon(Icon::Heart),
+        Item::new("Add to Queue", MenuAction::AddToQueue(one())).icon(Icon::Queue),
+        Item::submenu("Add to Playlist", add_to_playlist(path, playlists)).icon(Icon::Playlist),
+    ];
+    if let Some(name) = within {
+        let remove = MenuAction::RemoveFromPlaylist(name.to_owned(), path.to_owned());
+        items.push(Item::new("Remove from Playlist", remove).icon(Icon::Delete));
+    }
+    if let Some(web) = crate::cloud::drive_web_url(path) {
+        items.push(Item::new("Open in Browser", MenuAction::OpenInBrowser(web)).icon(Icon::GoTo));
+    }
+    items
 }
 
 /// A stream address: no file to show, probe or mark watched. A `saved` one can be removed.
@@ -1225,7 +1277,9 @@ pub fn queue_menu(
     playlists: &[String],
 ) -> Vec<Item> {
     use crate::ui::queue::QueueAction;
-    let mut items = if is_address(path) {
+    let mut items = if crate::cloud::is_cloud_path(path) {
+        cloud_file_menu(path, playlists, None)
+    } else if is_address(path) {
         stream_menu(path, playlists, false)
     } else {
         file_menu(path, playlists, None)

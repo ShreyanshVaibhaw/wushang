@@ -34,6 +34,11 @@ pub enum Dialog {
     NewProfile,
     /// Asks for a stream to play, or a podcast feed to add.
     Address(NetKind),
+    /// Connects a Google Drive account via OAuth 2.0 + PKCE. `configured` is true when an OAuth
+    /// client ID is already saved or supplied via environment/build config.
+    ConnectGoogleDrive {
+        configured: bool,
+    },
 }
 
 /// What the open dialog asks main.rs to do.
@@ -66,6 +71,10 @@ pub enum DialogAction {
     /// Download the release; on success show [`Dialog::Downloaded`], else report with
     /// [`Ui::dialog_error`].
     DownloadUpdate(crate::update::Release),
+    /// Starts Google Drive sign-in (with optional pasted credentials JSON / Client ID+Secret).
+    ConnectGoogleDrive(String),
+    /// Cancels an in-flight Google Drive browser sign-in when the user closes the dialog.
+    CancelGoogleDriveAuth,
 }
 
 /// What a click lands on.
@@ -451,7 +460,9 @@ impl State {
         match dialog {
             Dialog::NewPlaylist { files } => state.add_files(files),
             Dialog::RenamePlaylist(name) => state.field = TextField::new(&name),
-            Dialog::Address(_) => state.field = TextField::with_max(MAX_ADDRESS),
+            Dialog::Address(_) | Dialog::ConnectGoogleDrive { .. } => {
+                state.field = TextField::with_max(MAX_ADDRESS);
+            }
             Dialog::Properties(path) => state.rows = properties(&path),
             Dialog::About
             | Dialog::Shortcuts
@@ -476,6 +487,7 @@ impl State {
             Dialog::NewProfile => "New Profile",
             Dialog::Address(NetKind::Podcast) => "Add Podcast",
             Dialog::Address(_) => "Open Network Stream",
+            Dialog::ConnectGoogleDrive { .. } => "Connect Google Drive",
         }
     }
 
@@ -486,22 +498,29 @@ impl State {
                 | Dialog::RenamePlaylist(_)
                 | Dialog::NewProfile
                 | Dialog::Address(_)
+                | Dialog::ConnectGoogleDrive { .. }
         )
     }
 
-    /// The trimmed name, when it can be saved. An address is checked by main.rs on Save, since
-    /// one half typed always looks wrong.
+    /// The trimmed name, when it can be saved. An address or cloud credentials input is checked
+    /// by main.rs on Save, since one half typed always looks wrong.
     fn name(&self) -> Option<&str> {
         let name = self.field.text.trim();
-        let address = matches!(self.dialog, Dialog::Address(_));
-        (!name.is_empty() && (address || crate::library::check_name(name).is_ok())).then_some(name)
+        let raw = matches!(
+            self.dialog,
+            Dialog::Address(_) | Dialog::ConnectGoogleDrive { .. }
+        );
+        (!name.is_empty() && (raw || crate::library::check_name(name).is_ok())).then_some(name)
     }
 
     /// The live complaint about the typed name, before main.rs ever sees it.
     fn name_error(&self) -> Option<&'static str> {
         let name = self.field.text.trim();
-        let address = matches!(self.dialog, Dialog::Address(_));
-        (!name.is_empty() && !address && crate::library::check_name(name).is_err())
+        let raw = matches!(
+            self.dialog,
+            Dialog::Address(_) | Dialog::ConnectGoogleDrive { .. }
+        );
+        (!name.is_empty() && !raw && crate::library::check_name(name).is_err())
             .then_some("A name can't use < > : \" / \\ | ? *, end with a dot, or be a device name.")
     }
 
@@ -838,7 +857,10 @@ impl Painter {
             Dialog::Properties(_) => 640.0,
             Dialog::About | Dialog::Shortcuts => 600.0,
             Dialog::DeletePlaylist(_) | Dialog::NewProfile => 520.0,
-            Dialog::Address(_) | Dialog::Update(_) | Dialog::Downloaded(_) => 600.0,
+            Dialog::Address(_)
+            | Dialog::ConnectGoogleDrive { .. }
+            | Dialog::Update(_)
+            | Dialog::Downloaded(_) => 600.0,
         };
         let mut b = Builder {
             w,
@@ -855,6 +877,9 @@ impl Painter {
             }
             Dialog::NewProfile => self.profile_parts(&mut b, &mut g, d),
             Dialog::Address(kind) => self.address_parts(&mut b, &mut g, d, *kind),
+            Dialog::ConnectGoogleDrive { configured } => {
+                self.cloud_connect_parts(&mut b, &mut g, d, *configured)
+            }
             Dialog::About => about_parts(&mut b),
             Dialog::Shortcuts => {
                 let mut y = TITLE_H + 14.0;
@@ -1104,6 +1129,47 @@ impl Painter {
         )
     }
 
+    /// Connect Google Drive: accepts pasted credentials.json (or Client ID + Secret), or one-click
+    /// sign-in when credentials are already configured; shows progress while the browser signs in.
+    fn cloud_connect_parts(
+        &self,
+        b: &mut Builder,
+        g: &mut Geometry,
+        d: &State,
+        configured: bool,
+    ) -> f32 {
+        let w = b.w;
+        let heading = if configured {
+            "Google Drive Account"
+        } else {
+            "Google OAuth Credentials"
+        };
+        let help = if d.busy {
+            "Complete sign-in in your browser. wushang will connect automatically."
+        } else if configured {
+            "Click Sign in to connect via your browser, or paste new credentials.json below."
+        } else {
+            "Paste Google Cloud Desktop credentials.json (or Client ID and Secret) to sign in."
+        };
+        b.text(heading, Style::Heading, PAD, 87.0, w - PAD);
+        b.text(help, Style::Help, PAD, 117.0, w - PAD);
+        let field = Rect::new(PAD, 154.0, w - PAD, 188.0);
+        b.parts.push(Part::Field(field));
+        b.target(Target::Field, field);
+        if let Some(e) = &d.error {
+            b.text(e.as_str(), Style::Error, PAD, 201.0, w - PAD);
+        }
+        self.field_stops(g, d, field);
+        let can_submit = !d.busy && (configured || d.name().is_some());
+        let label = if d.busy { "Waiting..." } else { "Sign in" };
+        b.footer(
+            field.b + FOOTER_GAP,
+            Some((Target::Cancel, "Cancel")),
+            label,
+            can_submit,
+        )
+    }
+
     /// Measures where the caret can go in the name field.
     fn field_stops(&self, g: &mut Geometry, d: &State, field: Rect) {
         let text = &d.field.text;
@@ -1298,8 +1364,10 @@ impl Ui {
         d.typing = true;
         match key {
             VK_ESCAPE => {
+                let cancel_cloud =
+                    matches!(d.dialog, Dialog::ConnectGoogleDrive { .. }) && d.busy;
                 self.close_dialog();
-                None
+                cancel_cloud.then_some(Action::Dialog(DialogAction::CancelGoogleDriveAuth))
             }
             VK_RETURN => self.dialog_click(Target::Primary),
             _ => {
@@ -1372,8 +1440,25 @@ impl Ui {
         let action = match target {
             Target::Body | Target::Field => return None,
             Target::Close | Target::Cancel => {
+                let cancel_cloud =
+                    matches!(d.dialog, Dialog::ConnectGoogleDrive { .. }) && d.busy;
                 self.close_dialog();
-                return None;
+                return cancel_cloud.then_some(Action::Dialog(DialogAction::CancelGoogleDriveAuth));
+            }
+            Target::Primary if matches!(d.dialog, Dialog::ConnectGoogleDrive { .. }) => {
+                if d.busy {
+                    return None;
+                }
+                let Dialog::ConnectGoogleDrive { configured } = d.dialog else {
+                    unreachable!()
+                };
+                let typed = d.field.text.trim().to_owned();
+                if !configured && typed.is_empty() {
+                    return None;
+                }
+                d.busy = true;
+                d.error = None;
+                DialogAction::ConnectGoogleDrive(typed)
             }
             Target::Primary if d.has_field() => d.save()?,
             Target::Primary if matches!(d.dialog, Dialog::DeletePlaylist(_)) => {
@@ -1822,6 +1907,12 @@ impl Painter {
                     Dialog::NewProfile => "e.g., Late Night",
                     Dialog::Address(NetKind::Podcast) => "e.g., https://example.com/feed.xml",
                     Dialog::Address(_) => "e.g., https://example.com/live.m3u8",
+                    Dialog::ConnectGoogleDrive { configured: true } => {
+                        "Optional: paste credentials.json to replace saved OAuth client"
+                    }
+                    Dialog::ConnectGoogleDrive { configured: false } => {
+                        r#"Paste credentials.json or "client_id client_secret""#
+                    }
                     _ => "e.g., Favorite Videos",
                 };
                 self.say(rt, example, &r.field_text, area, &r.placeholder_fg);

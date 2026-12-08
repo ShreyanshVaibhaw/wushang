@@ -291,6 +291,13 @@ impl Painter {
             };
             let x = p.l + p.w() * fraction;
             if s.duration > 0.0 {
+                if let Some(buf) = s.buffered
+                    && buf as f32 > fraction
+                {
+                    let bx = p.l + p.w() * (buf.clamp(0.0, 1.0) as f32);
+                    let bfill = Rect::new(p.l, p.t, bx.max(p.l + 6.0), p.b);
+                    rt.FillRoundedRectangle(&rounded(bfill, 3.0), &self.buffered);
+                }
                 let fill = Rect::new(p.l, p.t, x.max(p.l + 6.0), p.b);
                 rt.FillRoundedRectangle(&rounded(fill, 3.0), &self.played);
             }

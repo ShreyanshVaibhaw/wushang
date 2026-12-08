@@ -158,6 +158,9 @@ pub struct Shared {
     pub scope: Mutex<(u32, Vec<f32>)>,
     /// A dropped live stream is being opened again.
     pub reconnecting: AtomicBool,
+    /// Fast-path flag: true while `seek.holding` is `Some(_)`, so the audio callback avoids
+    /// locking `seek` during normal playback.
+    pub seek_holding: AtomicBool,
 }
 
 /// How a live stream FFmpeg can't reconnect itself (RTSP, UDP) opens again when it drops.
@@ -209,6 +212,11 @@ struct Seek {
     last: f64,
     /// How the pending seek lands.
     kind: SeekKind,
+    /// Target the seek bar holds while a seek is pending or waiting for post-seek media.
+    /// `None` serial while the seek is still queued/executing in the demuxer; `Some(serial)`
+    /// once the demuxer finishes seeking and assigns `serial`. Cleared when media of `>= serial`
+    /// arrives (with no newer seek pending), or on seek error / reset.
+    holding: Option<(f64, Option<u64>)>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -243,6 +251,7 @@ impl Shared {
             audio_done: AtomicBool::new(false),
             scope: Mutex::new((0, Vec::with_capacity(SCOPE * 16))),
             reconnecting: AtomicBool::new(false),
+            seek_holding: AtomicBool::new(false),
         }
     }
 
@@ -258,6 +267,7 @@ impl Shared {
         self.clock.invalidate();
         self.serial.fetch_add(1, Relaxed);
         *self.seek.lock().unwrap() = Seek::default();
+        self.seek_holding.store(false, Relaxed);
         self.seek_floor.store(0, Relaxed);
         self.exact.store(true, Relaxed);
         for flag in [&self.video_done, &self.audio_master, &self.audio_done] {
@@ -304,6 +314,8 @@ impl Shared {
         seek.last = target.max(0.0);
         seek.pending = Some(seek.last);
         seek.kind = SeekKind::Exact;
+        seek.holding = Some((seek.last, None));
+        self.seek_holding.store(true, Relaxed);
     }
 
     /// A seek that shows the keyframe at or before `target` rather than the frame at it: fast
@@ -313,6 +325,8 @@ impl Shared {
         seek.last = target.max(0.0);
         seek.pending = Some(seek.last);
         seek.kind = SeekKind::Quick;
+        seek.holding = Some((seek.last, None));
+        self.seek_holding.store(true, Relaxed);
     }
 
     pub fn toggle_pause(&self) {
@@ -323,7 +337,12 @@ impl Shared {
 
     pub fn seek_by(&self, delta: f64) {
         let mut seek = self.seek.lock().unwrap();
-        let from = self.clock.media().unwrap_or(seek.last);
+        // While a previous seek is still in flight (e.g. remote Drive Range request), stack
+        // rapid arrow presses onto its target instead of the stale pre-seek clock.
+        let from = match seek.holding {
+            Some((held, _)) if delta != 0.0 => held,
+            _ => self.clock.media().unwrap_or(seek.last),
+        };
         seek.last = (from + delta).max(0.0);
         seek.pending = Some(seek.last);
         // No move at all re-reads where playback is (a recording starting), exactly.
@@ -332,6 +351,67 @@ impl Shared {
         } else {
             SeekKind::Jump(delta > 0.0)
         };
+        if delta != 0.0 {
+            seek.holding = Some((seek.last, None));
+            self.seek_holding.store(true, Relaxed);
+        }
+    }
+
+    /// Target position the seek bar should hold until post-seek frames or audio arrive.
+    pub fn held_seek(&self) -> Option<f64> {
+        if !self.seek_holding.load(Relaxed) {
+            return None;
+        }
+        self.seek.lock().unwrap().holding.map(|(t, _)| t)
+    }
+
+    /// Whether a seek is actively waiting on demux/decode so the loading spinner should show.
+    /// A paused audio-only stream stops spinning once the demuxer finishes seeking.
+    pub fn is_seek_buffering(&self, has_video: bool, paused: bool) -> bool {
+        if !self.seek_holding.load(Relaxed) {
+            return false;
+        }
+        let seek = self.seek.lock().unwrap();
+        match seek.holding {
+            None => false,
+            Some((_, Some(_))) if paused && !has_video && seek.pending.is_none() => false,
+            Some(_) => true,
+        }
+    }
+
+    /// Called by the demuxer once `input.seek` succeeded and `serial` was assigned.
+    fn finish_demux_seek(&self, serial: u64) {
+        let mut seek = self.seek.lock().unwrap();
+        if seek.pending.is_none()
+            && let Some((_, ref mut target_serial)) = seek.holding
+        {
+            *target_serial = Some(serial);
+        }
+    }
+
+    /// Called by the demuxer if `input.seek` failed so the seek bar never stays stuck.
+    fn fail_demux_seek(&self) {
+        let mut seek = self.seek.lock().unwrap();
+        if seek.pending.is_none() {
+            seek.holding = None;
+            self.seek_holding.store(false, Relaxed);
+        }
+    }
+
+    /// Called when a decoded video frame or audio clock sample of `serial` arrives. Clears the
+    /// held seek once the post-seek serial is reached and no newer seek is pending.
+    pub fn seek_arrived(&self, serial: u64) {
+        if !self.seek_holding.load(Relaxed) {
+            return;
+        }
+        if let Ok(mut seek) = self.seek.try_lock()
+            && seek.pending.is_none()
+            && let Some((_, Some(min_serial))) = seek.holding
+            && serial >= min_serial
+        {
+            seek.holding = None;
+            self.seek_holding.store(false, Relaxed);
+        }
     }
 
     /// Where the last seek went (0 before any): playback's place while the clock waits for the
@@ -666,6 +746,9 @@ pub fn spawn_demuxer(
                 };
                 if let Err(e) = sought {
                     eprintln!("seek to {target:.1}s failed: {e}");
+                    if !follower {
+                        shared.fail_demux_seek();
+                    }
                     continue;
                 }
                 let serial = if follower {
@@ -674,7 +757,9 @@ pub fn spawn_demuxer(
                     shared.seek_floor.store(target.max(0.0).to_bits(), Relaxed);
                     shared.exact.store(kind == SeekKind::Exact, Relaxed);
                     jump_floor = video;
-                    shared.serial.fetch_add(1, Relaxed) + 1
+                    let s = shared.serial.fetch_add(1, Relaxed) + 1;
+                    shared.finish_demux_seek(s);
+                    s
                 };
                 for r in routes.lock().unwrap().iter() {
                     r.queue.clear();
@@ -1073,5 +1158,60 @@ mod tests {
         assert!(!q.closed());
         q.close();
         assert!(q.closed());
+    }
+
+    #[test]
+    fn held_seek_prevents_snapback_until_post_seek_serial_arrives() {
+        let shared = Shared::new();
+        shared.clock.set_paused(true);
+        shared.clock.set(100.0);
+        assert_eq!(shared.held_seek(), None);
+
+        // Forwarding twice quickly while the first seek is still in flight stacks on the target,
+        // not the stale clock.
+        shared.seek_by(10.0);
+        assert_eq!(shared.held_seek(), Some(110.0));
+        shared.seek_by(10.0);
+        assert_eq!(shared.held_seek(), Some(120.0));
+
+        // Demuxer picks up the seek; stale serial-0 frames cannot clear the hold.
+        assert_eq!(shared.take_seek(), Some((120.0, SeekKind::Jump(true))));
+        shared.seek_arrived(0);
+        assert_eq!(shared.held_seek(), Some(120.0));
+
+        // A second click arrives while demuxer is still seeking the first: finishing the first
+        // seek (serial 1) must NOT clear the hold for the newer target (250.0).
+        shared.seek_to(250.0);
+        assert_eq!(shared.held_seek(), Some(250.0));
+        shared.finish_demux_seek(1);
+        shared.seek_arrived(1);
+        assert_eq!(shared.held_seek(), Some(250.0));
+
+        // Now the demuxer completes the newer seek (serial 2); stale serial 1 still doesn't clear,
+        // and serial 2 clears immediately.
+        assert_eq!(shared.take_seek(), Some((250.0, SeekKind::Exact)));
+        shared.finish_demux_seek(2);
+        shared.seek_arrived(1);
+        assert_eq!(shared.held_seek(), Some(250.0));
+        shared.seek_arrived(2);
+        assert_eq!(shared.held_seek(), None);
+
+        // A failed seek releases the hold cleanly so the bar never sticks.
+        shared.seek_to(500.0);
+        assert_eq!(shared.take_seek(), Some((500.0, SeekKind::Exact)));
+        shared.fail_demux_seek();
+        assert_eq!(shared.held_seek(), None);
+
+        // Paused audio-only stream stops spinning once demux seek finishes, while paused video
+        // keeps spinning until the decoded keyframe arrives.
+        shared.seek_to(42.0);
+        assert!(shared.is_seek_buffering(false, true));
+        assert!(shared.is_seek_buffering(true, true));
+        assert_eq!(shared.take_seek(), Some((42.0, SeekKind::Exact)));
+        shared.finish_demux_seek(3);
+        assert!(!shared.is_seek_buffering(false, true));
+        assert!(shared.is_seek_buffering(true, true));
+        shared.seek_arrived(3);
+        assert!(!shared.is_seek_buffering(true, true));
     }
 }

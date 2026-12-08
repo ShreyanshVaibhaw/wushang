@@ -10,6 +10,7 @@ mod audio;
 mod bookmarks;
 mod captions;
 mod capture;
+mod cloud;
 mod codepage;
 mod convert;
 mod d2d;
@@ -177,6 +178,9 @@ fn cannot_play(path: &Path) -> String {
     }
     match stream_host(path) {
         Some(host) => format!("Can't play the stream from {host}"),
+        None if cloud::is_cloud_path(path) => {
+            "Can't play the video from Google Drive".to_owned()
+        }
         None if disc::is_disc_path(path) => {
             "Can't play the disc (an encrypted one needs AACS or CSS keys)".to_owned()
         }
@@ -223,6 +227,8 @@ struct App {
     notices: (mpsc::Sender<String>, mpsc::Receiver<String>),
     /// Podcast feeds and the radio directory, fetched in the background.
     fetcher: net::Fetcher,
+    /// Google Drive OAuth, folder listings, thumbnails, and sibling subtitles (lazy).
+    cloud: cloud::CloudManager,
     /// The library page shown last, to notice when the Network pages are entered.
     shown_place: Option<Place>,
     /// Names for stream addresses played from a library page: a station or episode name.
@@ -363,11 +369,14 @@ impl App {
     /// The window's state, opening with tab `first`, with the library and the rest kept in
     /// `dir`.
     fn new(first: Tab, hw: Option<HwDevice>, settings: &Prefs, dir: &Path) -> App {
+        let cloud = cloud::CloudManager::load(dir);
+        let mut library = Library::load(dir);
+        library.set_cloud_accounts(cloud.accounts());
         App {
             tabs: vec![first],
             active: 0,
             hw,
-            library: Library::load(dir),
+            library,
             library_changed: false,
             downloading: None,
             durations: HashMap::new(),
@@ -385,6 +394,7 @@ impl App {
             notice: None,
             notices: mpsc::channel(),
             fetcher: net::Fetcher::new(),
+            cloud,
             shown_place: None,
             stream_titles: HashMap::new(),
             capture_devices: Arc::default(),
@@ -451,6 +461,7 @@ impl App {
         if seen {
             let line = match stream_host(path) {
                 Some(host) => format!("Connecting to {host}..."),
+                None if cloud::is_cloud_path(path) => "Connecting to Google Drive...".to_owned(),
                 None if disc::is_disc_path(path) => "Opening the disc...".to_owned(),
                 None => "Opening the capture device...".to_owned(),
             };
@@ -459,6 +470,14 @@ impl App {
         let title = match self.stream_titles.get(path) {
             Some(title) => title.clone(),
             None if !address => session::file_title(path),
+            None if cloud::is_cloud_path(path) => self
+                .library
+                .cloud_item_label(path)
+                .map(|n| session::file_title(Path::new(n)))
+                .or_else(|| {
+                    cloud::lookup_display_name(path).map(|n| session::file_title(Path::new(&n)))
+                })
+                .unwrap_or_else(|| "Google Drive Video".to_owned()),
             None if disc::is_disc_path(path) => disc::title(path),
             None if net::is_url_path(path) => net::url_name(&path.to_string_lossy()),
             None => "Capture".to_owned(),
@@ -550,6 +569,9 @@ impl App {
                     tab.shared.toggle_pause();
                 }
                 tab.start_subtitles(&p);
+                if cloud::is_cloud_path(path) {
+                    self.cloud.request_subtitles_for(path);
+                }
                 self.record(i);
                 self.refresh_watched(i);
                 true
@@ -2111,6 +2133,10 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let (mut shown, mut dropped) = (0u64, 0u64);
     let mut last_position = 0.0;
+    let mut shown_held_seek: Option<f64> = None;
+    let mut shown_buffered: Option<f64> = None;
+    let mut loading_since: Option<Instant> = None;
+    let mut was_spinning = false;
     // Whether the system is asked to keep the screen on.
     let mut awake = false;
     // Whether the pointer was hidden over the video, so it hides once each time the bars do.
@@ -2204,6 +2230,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             take_snapshot(&app, &mut renderer);
         }
         fetch_network(&mut app);
+        poll_cloud(&mut app, &mut renderer);
         app.take_recordings();
         app.watch_conversion();
         if let Some(opened) = app.finish_opening(app.active) {
@@ -2534,6 +2561,29 @@ fn run() -> Result<(), Box<dyn Error>> {
         };
 
         if let Some(f) = &next {
+            shared.seek_arrived(f.serial);
+        }
+        let duration = app.session().map_or(0.0, |s| s.duration);
+        let buffered = app.session().and_then(|s| cloud::buffered_fraction(&s.path));
+        let buffer_moved = match (buffered, shown_buffered) {
+            (Some(a), Some(b)) => (a - b).abs() >= 0.002,
+            (a, b) => a != b,
+        };
+        if buffer_moved {
+            shown_buffered = buffered;
+        }
+        let held_seek = shared.held_seek();
+        let seek_moved = held_seek != shown_held_seek;
+        if seek_moved {
+            shown_held_seek = held_seek;
+        }
+        if let Some(target) = held_seek {
+            last_position = if duration > 0.0 {
+                target.min(duration)
+            } else {
+                target
+            };
+        } else if let Some(f) = &next {
             last_position = f.pts;
         } else if let Some(t) = now {
             last_position = t;
@@ -2541,6 +2591,21 @@ fn run() -> Result<(), Box<dyn Error>> {
             // A tab left empty, or one whose stream is connecting, is at the start.
             last_position = 0.0;
         }
+        let is_loading = UI.with_borrow(|ui| ui.page == Page::Player)
+            && (app.tab().opening.is_some()
+                || shared.is_seek_buffering(has_video, paused)
+                || shared.reconnecting.load(Relaxed));
+        let loading = if is_loading {
+            let since = *loading_since.get_or_insert_with(Instant::now);
+            let secs = since.elapsed().as_secs_f32();
+            // Skip the spinner on instant (<150 ms) local or in-buffer seeks to avoid flicker.
+            (secs >= 0.15).then_some((secs - 0.15) * std::f32::consts::TAU * 1.25)
+        } else {
+            loading_since = None;
+            None
+        };
+        let spinner_repaint = loading.is_some() || was_spinning;
+        was_spinning = loading.is_some();
         // The mini player's progress bar moves while the library shows.
         let tick = card && now.is_some() && !paused && last_position.fract() < 0.02;
         // The audio visualizer draws in place of the cover, every pass while sound plays.
@@ -2548,7 +2613,16 @@ fn run() -> Result<(), Box<dyn Error>> {
         let visual_on = visualizer > 0
             && UI.with_borrow(|ui| ui.page == Page::Player)
             && app.session().is_some_and(|s| s.video_size.is_none());
-        if next.is_some() || needs_paint || stale || resized || tick || (visual_on && !paused) {
+        if next.is_some()
+            || needs_paint
+            || stale
+            || resized
+            || tick
+            || seek_moved
+            || buffer_moved
+            || spinner_repaint
+            || (visual_on && !paused)
+        {
             let new_frame = next.is_some();
             if let Some(f) = next {
                 app.tab_mut().current = Some(f);
@@ -2583,8 +2657,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let scene = Scene {
                     layout: &ui.layout,
                     hover: ui.hover,
-                    position: ui.seek_preview().map_or(last_position, |f| f * duration),
+                    position: ui.scrubbing().map_or(last_position, |f| f * duration),
                     duration,
+                    buffered,
+                    loading,
                     live: duration <= 0.0 && session.is_some_and(|s| net::is_address(&s.path)),
                     time_left: PREFS.with_borrow(|p| p.time_left),
                     // Reverse playback pauses underneath, but it is playing; an empty tab isn't.
@@ -2636,7 +2712,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 )
             })?;
             for path in renderer.take_wanted() {
-                thumbnailer.request(&path);
+                if cloud::is_cloud_path(&path) {
+                    app.cloud
+                        .request_thumbnail(&path, THUMB_SIZE.0, THUMB_SIZE.1);
+                } else {
+                    thumbnailer.request(&path);
+                }
             }
             // Count video frames, not repaints the interface asked for.
             if new_frame {
@@ -2833,11 +2914,16 @@ fn handle(app: &mut App, win: Window, hit: Hit) {
         Hit::Nav(section) => go(section.place()),
         Hit::AddItem => {
             let section = UI.with_borrow(|ui| ui.browse.place.section());
-            add_folder(section);
+            if section == Section::Cloud {
+                open_connect_google_drive(app);
+            } else {
+                add_folder(section);
+            }
         }
         Hit::AddHere => match UI.with_borrow(|ui| ui.browse.place.clone()) {
             Place::Playlists => create_playlist(app),
             Place::Playlist(name) => pick_media_files(Picked::PlaylistFiles(name)),
+            Place::Cloud | Place::CloudAccount(_) => open_connect_google_drive(app),
             place => add_folder(place.section()),
         },
         Hit::Back => UI.with_borrow_mut(|ui| ui.browse.back()),
@@ -2880,6 +2966,7 @@ fn handle(app: &mut App, win: Window, hit: Hit) {
                     library::Action::AddPodcast => {
                         open_dialog(app, Dialog::Address(NetKind::Podcast))
                     }
+                    library::Action::ConnectGoogleDrive => open_connect_google_drive(app),
                 },
             }
         }
@@ -2931,11 +3018,16 @@ fn play_entry(app: &mut App, path: &Path, place: &Place) -> bool {
     if let Place::Playlist(name) = place {
         app.mark_playlist(name);
     }
-    // Streams have no tags to name them by; the page's names do, for the whole queue.
-    if net::is_url_path(path) {
+    // Streams and cloud items take the page's names for the whole queue.
+    if net::is_url_path(path) || cloud::is_cloud_path(path) {
         for entry in app.library.entries(place) {
             if let Entry::Media { path, label, .. } = entry {
-                app.stream_titles.insert(path, label);
+                let title = if cloud::is_cloud_path(&path) {
+                    session::file_title(Path::new(&label))
+                } else {
+                    label
+                };
+                app.stream_titles.insert(path, title);
             }
         }
     }
@@ -3219,9 +3311,28 @@ fn menu_action(app: &mut App, win: Window, action: MenuAction) {
                 ui.browse.stale = true;
             });
         }
+        MenuAction::ConnectGoogleDrive => open_connect_google_drive(app),
+        MenuAction::DisconnectCloud(id) => {
+            app.cloud.disconnect(&id);
+            app.library.set_cloud_accounts(app.cloud.accounts());
+            app.library.forget_cloud_folders();
+            app.notice = Some(("Disconnected Google Drive".into(), Instant::now()));
+            UI.with_borrow_mut(|ui| {
+                let viewing = match &ui.browse.place {
+                    Place::CloudAccount(a) | Place::CloudDrive { account: a, .. } => a == &id,
+                    _ => false,
+                };
+                if viewing {
+                    ui.browse.go(Place::Cloud);
+                }
+                ui.browse.stale = true;
+            });
+        }
+        MenuAction::OpenInBrowser(url) => platform::open_with_default_app(Path::new(&url)),
         MenuAction::AddFolder(section) => add_folder(section),
         MenuAction::Resync => {
             app.library.forget_media_folders();
+            app.library.forget_cloud_folders();
             app.music.scan(app.library.roots(Section::Music));
             UI.with_borrow_mut(|ui| ui.browse.stale = true);
         }
@@ -3406,6 +3517,20 @@ fn apply_dialog(app: &mut App, win: Window, action: DialogAction) {
             }
         },
         DialogAction::DownloadUpdate(release) => app.downloading = Some(update::download(&release)),
+        DialogAction::ConnectGoogleDrive(typed) => {
+            let client = if typed.is_empty() {
+                app.cloud.configured_client().ok_or_else(|| {
+                    "Paste your Google Cloud Desktop credentials.json or Client ID first.".to_owned()
+                })
+            } else {
+                cloud::OAuthClient::parse_input(&typed)
+            };
+            match client.and_then(|c| app.cloud.start_auth(c)) {
+                Ok(()) => {}
+                Err(e) => UI.with_borrow_mut(|ui| ui.dialog_error(e)),
+            }
+        }
+        DialogAction::CancelGoogleDriveAuth => app.cloud.cancel_auth(),
         DialogAction::DeletePlaylist(name) => {
             if let Err(e) = app.library.delete_playlist(&name) {
                 eprintln!("library: cannot delete {name}: {e}");
@@ -4203,6 +4328,9 @@ fn fetch_network(app: &mut App) {
         let timeout = Duration::from_secs(prefs().net_timeout.into());
         match &place {
             Place::Podcast(url) => app.fetcher.feed(url, timeout),
+            Place::CloudDrive {
+                account, target, ..
+            } => app.cloud.request_list(account, target.clone()),
             _ => app.fetcher.stations(timeout),
         }
     }
@@ -4219,6 +4347,101 @@ fn fetch_network(app: &mut App) {
     }
     if !ready.is_empty() {
         UI.with_borrow_mut(|ui| ui.browse.stale = true);
+    }
+}
+
+fn open_connect_google_drive(app: &App) {
+    let configured = app.cloud.configured_client().is_some();
+    open_dialog(app, Dialog::ConnectGoogleDrive { configured });
+}
+
+/// Processes finished Google Drive auth, folder listing, thumbnail, and sibling subtitle events.
+fn poll_cloud(app: &mut App, renderer: &mut render::Renderer) {
+    let ready = app.cloud.take_ready();
+    if ready.is_empty() {
+        return;
+    }
+    let mut browse_stale = false;
+    let mut ui_dirty = false;
+    for event in ready {
+        match event {
+            cloud::CloudEvent::AuthFinished(Ok(info)) => {
+                app.library.set_cloud_accounts(app.cloud.accounts());
+                app.notice = Some((
+                    format!("Connected Google Drive ({})", info.email),
+                    Instant::now(),
+                ));
+                UI.with_borrow_mut(|ui| {
+                    ui.close_dialog();
+                    ui.browse.go(Place::CloudAccount(info.id));
+                    ui.browse.stale = true;
+                    ui.dirty = true;
+                });
+            }
+            cloud::CloudEvent::AuthFinished(Err(msg)) => {
+                let had_dialog = UI.with_borrow_mut(|ui| {
+                    let open = ui
+                        .dialog
+                        .as_ref()
+                        .is_some_and(|d| matches!(d.dialog, Dialog::ConnectGoogleDrive { .. }));
+                    if open {
+                        ui.dialog_error(msg.clone());
+                    }
+                    open
+                });
+                if !had_dialog {
+                    app.notice = Some((msg, Instant::now()));
+                }
+                ui_dirty = true;
+            }
+            cloud::CloudEvent::Listed {
+                account,
+                target,
+                result,
+            } => {
+                app.library.cloud_fetched(&account, &target, result);
+                browse_stale = true;
+            }
+            cloud::CloudEvent::ThumbnailReady { path, thumb } => {
+                let picture = thumb.as_ref().map(|t| t.as_ref());
+                renderer.add_thumbnail(
+                    path,
+                    picture.flatten().map(|t| (t.width, t.height, &t.bgra[..])),
+                    picture.is_some(),
+                );
+                ui_dirty = true;
+            }
+            cloud::CloudEvent::SubtitlesReady { media, files } => {
+                let p = prefs();
+                for tab in &mut app.tabs {
+                    if tab.session.as_ref().is_some_and(|s| s.path == media) {
+                        let first_added = tab.external.len();
+                        for f in &files {
+                            if !tab.external.iter().any(|(existing, _)| existing == f) {
+                                tab.external.push((f.clone(), None));
+                            }
+                        }
+                        if tab.embedded.is_none()
+                            && tab.external_selected.is_none()
+                            && p.subtitles
+                            && p.auto_subs
+                            && first_added < tab.external.len()
+                        {
+                            tab.show_external(Some(first_added));
+                        }
+                        ui_dirty = true;
+                    }
+                }
+            }
+        }
+    }
+    if browse_stale || ui_dirty {
+        UI.with_borrow_mut(|ui| {
+            if browse_stale {
+                ui.browse.stale = true;
+            }
+            ui.dirty = true;
+        });
     }
 }
 

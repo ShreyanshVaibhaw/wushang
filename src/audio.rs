@@ -355,6 +355,9 @@ impl Device {
                     if latency > 0.0 || shared.clock.get().is_none() {
                         let heard = pts - latency * speed;
                         shared.clock.set_with_lead(heard, effects.delay());
+                        if let Some(span) = ring.spans.front() {
+                            shared.seek_arrived(span.serial);
+                        }
                     }
                 }
                 for (o, s) in out.iter_mut().zip(ring.samples.drain(..n)) {

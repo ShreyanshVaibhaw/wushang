@@ -28,6 +28,8 @@ pub(super) fn scene<'a>(
         hover: None,
         position: 754.0,
         duration: 2843.0,
+        buffered: None,
+        loading: None,
         live: false,
         time_left: false,
         paused: true,
@@ -512,4 +514,149 @@ fn render_check_shortcuts() {
     let mut s = scene(&layout, &browse, &style);
     s.dialog = ui.dialog.as_ref();
     shoot(&ctx, &mut painter, &s, "shortcuts");
+}
+
+#[test]
+fn cloud_section_and_overlay_rail_fit_minimum_window() {
+    let (_ctx, painter) = painter();
+    let mut browse = Browse::new();
+    browse.place = Place::Cloud;
+    browse.crumbs = vec![Crumb {
+        label: "Cloud".into(),
+        place: Place::Cloud,
+    }];
+    browse.entries = vec![
+        Entry::Action {
+            label: "Connect Google Drive".into(),
+            action: crate::library::Action::ConnectGoogleDrive,
+        },
+        Entry::Folder {
+            label: "viewer@example.com".into(),
+            place: Place::CloudAccount("gd_12345678".into()),
+        },
+    ];
+    // Library view at MIN_SIZE (800x450): all 7 sections + Add item must fit inside the window.
+    let layout = painter.library_layout(800.0, 450.0, &browse, None);
+    let cloud_btn = layout.button(Hit::Nav(Section::Cloud));
+    let add_btn = layout.button(Hit::AddItem);
+    assert!(cloud_btn.h() > 0.0);
+    assert!(add_btn.b <= 450.0, "Add item overflowed minimum window: {add_btn:?}");
+
+    // Player overlay sidebar rail at MIN_SIZE (800x450): all 7 icons + Add must stay inside panel.
+    let mut player_layout = Layout::new(800.0, 450.0, true, false);
+    painter.add_overlay(&mut player_layout, &browse);
+    let panel = player_layout.browse.overlay.expect("overlay panel");
+    let rail_add = player_layout.button(Hit::AddItem);
+    assert!(
+        rail_add.b <= panel.b,
+        "Overlay rail Add icon overflowed panel: rail_add={rail_add:?} panel={panel:?}"
+    );
+}
+
+#[test]
+#[ignore = "writes PNGs to look at"]
+fn render_check_cloud() {
+    let (ctx, mut painter) = painter();
+    let mut browse = Browse::new();
+    browse.place = Place::Cloud;
+    browse.crumbs = vec![Crumb {
+        label: "Cloud".into(),
+        place: Place::Cloud,
+    }];
+    browse.entries = vec![
+        Entry::Action {
+            label: "Connect Google Drive".into(),
+            action: crate::library::Action::ConnectGoogleDrive,
+        },
+        Entry::Folder {
+            label: "viewer@example.com".into(),
+            place: Place::CloudAccount("gd_12345678".into()),
+        },
+    ];
+    let layout = painter.library_layout(1280.0, 720.0, &browse, None);
+    let style = CaptionStyle::default();
+    let s = scene(&layout, &browse, &style);
+    shoot(&ctx, &mut painter, &s, "cloud");
+
+    let mut ui = Ui::new();
+    ui.open_dialog(Dialog::ConnectGoogleDrive { configured: false });
+    let mut dlayout = Layout::new(1280.0, 720.0, true, false);
+    painter.add_dialog(&mut dlayout, ui.dialog.as_ref().unwrap());
+    let mut ds = scene(&dlayout, &browse, &style);
+    ds.dialog = ui.dialog.as_ref();
+    shoot(&ctx, &mut painter, &ds, "cloud-connect");
+
+    let play_layout = Layout::new(1280.0, 720.0, true, false);
+    let mut ps = scene(&play_layout, &browse, &style);
+    ps.buffered = Some(0.58);
+    ps.loading = Some(0.8);
+    shoot(&ctx, &mut painter, &ps, "cloud-buffered-bar");
+}
+
+#[test]
+fn buffered_bar_and_spinner_paint_visibly_in_dark_and_light_themes() {
+    for light in [false, true] {
+        theme::set(theme::Theme {
+            light,
+            ..theme::Theme::default()
+        });
+        let (ctx, mut painter) = painter();
+        let browse = Browse::new();
+        let style = CaptionStyle::default();
+        let layout = Layout::new(1280.0, 720.0, true, false);
+
+        // Baseline frame without buffer or spinner.
+        let base = scene(&layout, &browse, &style);
+        let c_base = paint(&ctx, &mut painter, &base);
+
+        // With buffered=0.70 and loading spinner active.
+        let mut active = scene(&layout, &browse, &style);
+        active.buffered = Some(0.70);
+        active.loading = Some(0.4);
+        let c_active = paint(&ctx, &mut painter, &active);
+
+        // Midpoint of track (at 50%, well ahead of played 26.5% and inside buffered 70%) must differ.
+        let t = layout.track;
+        let mid_x = t.l + t.w() * 0.50;
+        let mid_y = (t.t + t.b) / 2.0;
+        assert_ne!(
+            pixel_at(&c_base, mid_x, mid_y),
+            pixel_at(&c_active, mid_x, mid_y),
+            "buffered grey bar did not paint visibly (light={light})"
+        );
+
+        // Center of video area must show the dark spinner badge + white arc.
+        let vx = (layout.video.l + layout.video.r) / 2.0;
+        let vy = (layout.video.t + layout.video.b) / 2.0;
+        assert_ne!(
+            pixel_at(&c_base, vx, vy),
+            pixel_at(&c_active, vx, vy),
+            "loading spinner badge did not paint in video center (light={light})"
+        );
+    }
+    theme::set(theme::Theme::default());
+}
+
+#[test]
+fn connect_google_drive_dialog_flow_and_cancellation() {
+    let mut ui = Ui::new();
+    ui.open_dialog(Dialog::ConnectGoogleDrive { configured: true });
+    let (ctx, painter) = painter();
+    let mut layout = Layout::new(1280.0, 720.0, true, false);
+    painter.add_dialog(&mut layout, ui.dialog.as_ref().unwrap());
+    ui.layout = layout;
+    // Configured dialog allows 1-click Sign in with empty field, sets busy, and Cancel cancels auth.
+    assert!(matches!(
+        ui.dialog_click(dialog::Target::Primary),
+        Some(Action::Dialog(DialogAction::ConnectGoogleDrive(ref s))) if s.is_empty()
+    ));
+    // Repeated click while busy is ignored.
+    assert!(ui.dialog_click(dialog::Target::Primary).is_none());
+    // Cancel emits CancelGoogleDriveAuth and closes dialog.
+    assert!(matches!(
+        ui.dialog_click(dialog::Target::Cancel),
+        Some(Action::Dialog(DialogAction::CancelGoogleDriveAuth))
+    ));
+    assert!(ui.dialog.is_none());
+    drop(ctx);
 }
