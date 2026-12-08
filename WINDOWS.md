@@ -53,7 +53,7 @@ The third lists the basic keyboard shortcuts; Finish, or Esc at any step, closes
 ### Library
 
 The library page follows the redesign's library frames.
-The sidebar has Home, Videos, Music, Network, Playlists and Recent, plus "Add item", which adds a folder through the system folder picker.
+The sidebar has Home, Videos, Music, Cloud, Network, Playlists and Recent, plus "Add item", which adds a folder through the system folder picker (or connects a Google Drive account while on Cloud).
 On first run Videos and Music start with your Windows Videos and Music folders.
 Folders open in place, with back and forward arrows and a breadcrumb that shortens to "..." when the window is narrow.
 The header shows the item count, the sort menu (unwatched or watched first, newest or oldest, title, artist or album; the orange dot means it isn't title A-Z), grid or list view, and a search box that filters the page as you type.
@@ -208,6 +208,16 @@ Ctrl+9 selects the last tab.
 Ctrl+W or a tab's close button closes it and saves its playback position.
 Closing the last tab stops playback and keeps one empty tab available.
 An empty active tab is reused when opening a file in a new tab.
+
+### Cloud
+
+The Cloud section connects one or more Google Drive accounts via native OAuth 2.0 + PKCE (using a temporary `127.0.0.1` loopback callback in your default browser) and streams your videos and audio directly at original quality without downloading them to disk.
+Click "Connect Google Drive" to sign in: paste your Google Cloud Desktop OAuth `credentials.json` (or Client ID and Client Secret) once, or set `WUSHANG_GDRIVE_CLIENT_ID` and `WUSHANG_GDRIVE_CLIENT_SECRET` in the environment.
+Tokens are stored locally in `cloud.txt` beside the library state (`%APPDATA%\wushang`), and zero network requests run until you open Cloud or play a Drive file.
+
+Each connected account exposes My Drive (with full nested folder breadcrumbs), All Videos, Shared with me, Starred and Shared Drives, showing Google Drive thumbnails in the grid (decoded via WIC) and automatically loading matching `.srt`, `.ass`, `.ssa` or `.vtt` subtitle files from the same Drive folder.
+Playback runs through a private, per-process `127.0.0.1` loopback HTTP Range proxy over WinHTTP that refreshes expired OAuth tokens automatically, keeps a bounded 48 MiB read-ahead / 12 MiB rewind buffer in RAM (shown as a grey preloaded bar ahead of the orange handle on the seek bar for instant in-buffer seeking), and displays a centered loading spinner while waiting on unbuffered remote seeks.
+Played Drive files keep their resume position, Continue Watching progress, bookmarks, favourites and playlist entries across restarts; right-click an account or use the header's `...` menu to Resync or Disconnect.
 
 ### Network
 

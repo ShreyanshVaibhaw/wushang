@@ -37,6 +37,7 @@ Updates keep your library, settings, and playback history.
 - **Media library.** Add video and music folders, search, mark favourites, resume from Recent, and create or export M3U playlists.
 - **Player controls.** Preview frames while seeking, use the mini player, rearrange the control bar, and choose audio and subtitle languages per folder or playlist.
 - **Subtitles and audio.** Switch tracks, load external subtitles, render styled ASS/SSA with libass, and adjust playback speed, equalizer, or audio delay.
+- **Cloud Drive.** Connect one or more Google Drive accounts via native OAuth 2.0 + PKCE and stream videos and audio at original quality with a 48 MiB in-RAM read-ahead cache, grey buffered seek bar, centered loading spinner, thumbnails, and automatic sibling subtitles.
 - **Streams and discs.** Play HTTP(S), HLS, RTSP, UDP, and RTP streams, subscribe to RSS or Atom podcasts, or browse internet radio.
   wushang also plays the main title of an unencrypted DVD or Blu-ray, without disc menus.
 - **Recording and conversion.** Take snapshots, record media or a capture device, convert files to MP4 or MP3, and serve compatible media over HTTP to other players on your local network.
@@ -51,13 +52,13 @@ Updates keep your library, settings, and playback history.
 
 Opening media from File Explorer (Windows) or Finder, Open With, or the Dock (macOS) while wushang is running opens it in a new tab in the existing window so whatever is already playing continues; several files opened together share one tab, queued in order.
 
-## What changed in 1.0.6
+## What changed in 1.1.0
 
-- **Windows Explorer new-tab forwarding:** Double-clicking a file in File Explorer, using Open With, or launching `wushang.exe <file>` while wushang is already running opens it in a new tab in the existing window and brings it to the front.
-- **Expanded Windows codec coverage:** Rebuilt Windows FFmpeg 9.0.2 DLLs now include WMV 7/8 (`wmv1`, `wmv2`), MS-MPEG-4 v1/v2, `vc1image`, `wmv3image`, WMA 1/2/Pro/Lossless/Voice, and PNG album cover art decoding.
-- **Full Windows/macOS feature parity:** Brings conversion reliability and non-blocking quit cleanup, 32 MB podcast feeds and WinHTTP fetch/update deadlines, bounded LRU thumbnail caching, picture subtitle and dropped-subtitle support, missing-file queue skipping, and clamped scrolling / `TextField` search / button-anchored menus to Windows.
+- **Cloud Drive (Google Drive):** Connects one or more Google Drive accounts via native OAuth 2.0 + PKCE and browses **My Drive** (with nested folder breadcrumbs), **All Videos**, **Shared with me**, **Starred**, and **Shared Drives** with Drive thumbnails, shortcut resolution, automatic sibling subtitle loading (`.srt`, `.ass`, `.ssa`, `.vtt`), and persisted Continue Watching / Recent / Favorites / Playlist entries across restarts.
+- **Original-quality streaming + 48 MiB read-ahead proxy:** Streams directly through a private per-process `127.0.0.1` loopback HTTP Range proxy (WinHTTP on Windows, zero disk writes) with automatic OAuth token refresh, idle-connection resume, and a 48 MiB read-ahead / 12 MiB rewind RAM window.
+- **Grey buffered seek bar, zero-snap-back seek holding, and loading spinner:** Draws the preloaded RAM buffer ahead of the orange handle on the seek bar (player and mini player), holds the seek target smoothly until post-seek frames arrive while stacking rapid arrow skips, and shows a centered loading spinner during unbuffered remote seeks or stream opens.
 
-See the [1.0.6 release notes](https://github.com/ShreyanshVaibhaw/wushang/releases/tag/v1.0.6) for the full Windows and macOS release list and checksums.
+See the [1.1.0 release notes](https://github.com/ShreyanshVaibhaw/wushang/releases/tag/v1.1.0) for the Windows and macOS downloads and SHA-256 checksums.
 
 ## Build from source
 
