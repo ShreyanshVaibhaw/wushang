@@ -125,12 +125,14 @@ pub fn decode(text: &[u8], cp: u32, strict: bool) -> Option<String> {
             return None;
         }
         let words: Vec<u16> = text
-            .chunks_exact(2)
-            .map(|b| {
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| {
                 if cp == UTF16LE {
-                    u16::from_le_bytes([b[0], b[1]])
+                    u16::from_le_bytes(b)
                 } else {
-                    u16::from_be_bytes([b[0], b[1]])
+                    u16::from_be_bytes(b)
                 }
             })
             .collect();

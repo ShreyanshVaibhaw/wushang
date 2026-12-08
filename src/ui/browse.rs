@@ -9,10 +9,11 @@ use super::*;
 use crate::library::{Crumb, Entry, Library, MediaKind, Place};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK_RETURN};
 
-pub const SECTIONS: [Section; 6] = [
+pub const SECTIONS: [Section; 7] = [
     Section::Home,
     Section::Videos,
     Section::Music,
+    Section::Cloud,
     Section::Network,
     Section::Playlists,
     Section::Recent,
@@ -600,9 +601,10 @@ fn scrolled(
 }
 
 fn rail_icon(panel: Rect, i: usize) -> Rect {
+    let pitch = ((panel.h() - 48.0) / SECTIONS.len() as f32).clamp(36.0, NAV_PITCH);
     Rect::around(
         panel.l + RAIL_W / 2.0,
-        panel.t + 24.0 + NAV_PITCH * i as f32,
+        panel.t + 24.0 + pitch * i as f32,
         36.0,
     )
 }
@@ -1320,6 +1322,8 @@ impl Painter {
             (Section::Videos, true) => &a.videos,
             (Section::Music, false) => &i.music,
             (Section::Music, true) => &a.music,
+            (Section::Cloud, false) => &i.cloud,
+            (Section::Cloud, true) => &a.cloud,
             (Section::Network, false) => &i.network,
             (Section::Network, true) => &a.network,
             (Section::Playlists, false) => &i.playlists,
@@ -1416,7 +1420,9 @@ impl Painter {
                                         (tile.thumb.t + tile.thumb.b) / 2.0,
                                     );
                                     let scale = if grid { 2.0 } else { 1.0 };
-                                    let icon = if stream {
+                                    let icon = if crate::cloud::is_cloud_path(path) {
+                                        &self.icons.cloud
+                                    } else if stream {
                                         &self.icons.network
                                     } else {
                                         &self.icons.music

@@ -104,9 +104,17 @@ pub fn open_input(
         let url = crate::disc::url(path)?;
         return ff::format::input(&url).map_err(|e| format!("can't play the disc: {e}"));
     }
-    if !net::is_url_path(path) {
+    let cloud = crate::cloud::is_cloud_path(path);
+    if !net::is_url_path(path) && !cloud {
         return open_file(path);
     }
+    let resolved;
+    let open_target: &Path = if cloud {
+        resolved = PathBuf::from(crate::cloud::resolve_playback_url(path)?);
+        &resolved
+    } else {
+        path
+    };
     let url = path.to_string_lossy();
     let micros = (u64::from(options.timeout) * 1_000_000).to_string();
     let mut dict = ff::Dictionary::new();
@@ -115,6 +123,9 @@ pub fn open_input(
     dict.set("rw_timeout", &micros);
     dict.set("timeout", &micros);
     dict.set("user_agent", concat!("wushang/", env!("CARGO_PKG_VERSION")));
+    if cloud {
+        dict.set("seekable", "1");
+    }
     if options.reconnect {
         // http: reconnect on drops and errors, backing off up to the timeout; HLS retries a
         // segment instead of skipping it.
@@ -129,8 +140,12 @@ pub fn open_input(
         dict.set("reconnect_delay_max", &options.timeout.to_string());
     }
     let cancel = cancel.clone();
-    ff::format::input_with_interrupt_and_dictionary(path, move || cancel.load(Relaxed), dict)
-        .map_err(|e| format!("cannot open {}: {e}", net::redact(&url)))
+    ff::format::input_with_interrupt_and_dictionary(
+        open_target,
+        move || cancel.load(Relaxed),
+        dict,
+    )
+    .map_err(|e| format!("cannot open {}: {e}", net::redact(&url)))
 }
 
 /// Opens a local file. The `file:` prefix keeps FFmpeg from reading the path as another of its
@@ -378,12 +393,17 @@ impl Session {
         };
 
         let url = net::is_url_path(path).then(|| path.to_string_lossy().into_owned());
+        let cloud = crate::cloud::is_cloud_path(path);
         let capture = crate::capture::is_capture_path(path);
         let disc = crate::disc::is_disc_path(path);
         let title = match &url {
             // The app names a device after the menu entry it came from.
             _ if capture => "Capture".to_owned(),
             _ if disc => crate::disc::title(path),
+            _ if cloud => crate::cloud::lookup_display_name(path)
+                .map(|n| file_title(Path::new(&n)))
+                .or_else(|| meta(&input.metadata(), c"title"))
+                .unwrap_or_else(|| "Google Drive Video".to_owned()),
             // A stream's own title ("icy-name" for radio) beats its address.
             Some(url) => meta(&input.metadata(), c"icy-name")
                 .or_else(|| meta(&input.metadata(), c"title"))
@@ -392,6 +412,7 @@ impl Session {
         };
         let folder = match &url {
             _ if capture || disc => String::new(),
+            _ if cloud => "Google Drive".to_owned(),
             Some(url) => net::host_of(url).unwrap_or_default(),
             None => path
                 .parent()
@@ -459,8 +480,8 @@ impl Session {
                 give_up: std::time::Duration::from_secs(options.timeout.into()),
             }
         });
-        // Plain files only: a stream or a disc would be read twice over.
-        let reopen = (!capture && !disc && url.is_none()).then(|| reopener(path));
+        // Plain files only: a stream, cloud file, or disc would be read twice over.
+        let reopen = (!capture && !disc && !cloud && url.is_none()).then(|| reopener(path));
         let copies = vec![session.record.clone(), session.stream.clone()];
         session.demuxer = Some(player::spawn_demuxer(
             input,
@@ -887,6 +908,7 @@ impl Drop for Session {
         {
             _ = t.join();
         }
+        crate::cloud::release_stream(&self.path);
         if let Some((_, packets)) = self.subtitle_track.take() {
             packets.close();
         }

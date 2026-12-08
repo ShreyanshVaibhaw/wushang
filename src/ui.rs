@@ -38,7 +38,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::core::{Error, Result, w};
-use windows_numerics::Matrix3x2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 const TITLE_BAR: f32 = 40.0;
 const CONTROL_BAR: f32 = 54.0;
@@ -1025,6 +1025,10 @@ pub struct Scene<'a> {
     /// Seconds.
     pub position: f64,
     pub duration: f64,
+    /// Preloaded fraction (`0.0..=1.0`) for cloud/network read-ahead, drawn in grey on the bar.
+    pub buffered: Option<f64>,
+    /// Spinner angle in radians while seeking/buffering/connecting, None when playing smoothly.
+    pub loading: Option<f32>,
     /// A stream with no end, like radio: its length reads "Live".
     pub live: bool,
     /// Show the time left instead of the duration.
@@ -1210,6 +1214,7 @@ icons! {
         home = "nav_home.svg",
         videos = "nav_videos.svg",
         music = "nav_music.svg",
+        cloud = "nav_cloud.svg",
         network = "nav_network.svg",
         playlists = "nav_playlists.svg",
         recent = "nav_recent.svg",
@@ -1229,6 +1234,7 @@ struct ActiveIcons {
     home: Svg,
     videos: Svg,
     music: Svg,
+    cloud: Svg,
     network: Svg,
     playlists: Svg,
     recent: Svg,
@@ -1241,6 +1247,7 @@ impl ActiveIcons {
             home: tint(include_bytes!("../assets/icons/nav_home.svg"))?,
             videos: tint(include_bytes!("../assets/icons/nav_videos.svg"))?,
             music: tint(include_bytes!("../assets/icons/nav_music.svg"))?,
+            cloud: tint(include_bytes!("../assets/icons/nav_cloud.svg"))?,
             network: tint(include_bytes!("../assets/icons/nav_network.svg"))?,
             playlists: tint(include_bytes!("../assets/icons/nav_playlists.svg"))?,
             recent: tint(include_bytes!("../assets/icons/nav_recent.svg"))?,
@@ -1467,6 +1474,7 @@ pub struct Painter {
     fg: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
     track: ID2D1SolidColorBrush,
+    buffered: ID2D1SolidColorBrush,
     played: ID2D1SolidColorBrush,
     /// The seek bar's subtitle marks.
     marks: ID2D1SolidColorBrush,
@@ -1505,6 +1513,11 @@ pub struct Painter {
     stats_text: IDWriteTextFormat,
     stats_bg: ID2D1SolidColorBrush,
     stats_fg: ID2D1SolidColorBrush,
+    spinner_bg: ID2D1SolidColorBrush,
+    spinner_track: ID2D1SolidColorBrush,
+    spinner_fg: ID2D1SolidColorBrush,
+    spinner: ID2D1PathGeometry1,
+    spinner_stroke: ID2D1StrokeStyle,
     /// Where the renderer put the picture this frame (after crop, zoom and rotation), in DIPs.
     pub picture: Option<Rect>,
 }
@@ -1518,6 +1531,33 @@ impl Painter {
         let format = |size: f32, align| {
             text_format(&dwrite, &fonts, size, DWRITE_FONT_WEIGHT_REGULAR, align)
         };
+        let spinner = unsafe {
+            let path = factory.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            let r = 22.0f32;
+            let sweep = 260.0f32.to_radians();
+            let steps = 40usize;
+            sink.BeginFigure(Vector2 { X: r, Y: 0.0 }, D2D1_FIGURE_BEGIN_HOLLOW);
+            for i in 1..=steps {
+                let a = sweep * (i as f32 / steps as f32);
+                sink.AddLine(Vector2 {
+                    X: r * a.cos(),
+                    Y: r * a.sin(),
+                });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+            path
+        };
+        let spinner_stroke: ID2D1StrokeStyle = unsafe {
+            let props = D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            };
+            factory.CreateStrokeStyle(&props, None)?.into()
+        };
         Ok(Painter {
             icons: Icons::load(ctx)?,
             bg: brush(BG_A3, 1.0)?,
@@ -1525,6 +1565,7 @@ impl Painter {
             fg: brush(FG_A2, 1.0)?,
             accent: brush(ACCENT, 1.0)?,
             track: brush(BG_B2, 1.0)?,
+            buffered: brush(FG_A2, 0.35)?,
             played: brush(BG_ACCENT_BRIGHT, 1.0)?,
             marks: brush(0xFFFFFF, 0.35)?,
             hover: brush(0xFFFFFF, 0.06)?,
@@ -1570,6 +1611,11 @@ impl Painter {
             // Over the video, so the same in every theme.
             stats_bg: brush(0x000000, 0.6)?,
             stats_fg: brush(theme::fixed(FG_A2), 1.0)?,
+            spinner_bg: brush(theme::fixed(0x000000), 0.48)?,
+            spinner_track: brush(theme::fixed(0xFFFFFF), 0.18)?,
+            spinner_fg: brush(theme::fixed(0xFFFFFF), 0.94)?,
+            spinner,
+            spinner_stroke,
             picture: None,
             factory,
             dwrite,
@@ -1755,6 +1801,7 @@ impl Painter {
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
+            self.loading_spinner(rt, s, l.video);
             self.notice(rt, s, c);
             if !l.bars {
                 return Ok(());
@@ -1831,6 +1878,43 @@ impl Painter {
             ctx.SetTransform(&m);
             ctx.DrawSvgDocument(&svg.doc);
             ctx.SetTransform(&Matrix3x2::identity());
+        }
+    }
+
+    /// YouTube-style spinning ring centered in the video while a remote seek or connection loads.
+    unsafe fn loading_spinner(&self, rt: &ID2D1RenderTarget, s: &Scene, video: Rect) {
+        let Some(angle) = s.loading else { return };
+        if video.w() < 80.0 || video.h() < 80.0 {
+            return;
+        }
+        let cx = (video.l + video.r) / 2.0;
+        let cy = (video.t + video.b) / 2.0;
+        let center = Vector2 { X: cx, Y: cy };
+        let badge = D2D1_ELLIPSE {
+            point: center,
+            radiusX: 34.0,
+            radiusY: 34.0,
+        };
+        let ring = D2D1_ELLIPSE {
+            point: center,
+            radiusX: 22.0,
+            radiusY: 22.0,
+        };
+        let (sin, cos) = angle.sin_cos();
+        let rot = Matrix3x2 {
+            M11: cos,
+            M12: sin,
+            M21: -sin,
+            M22: cos,
+            M31: cx,
+            M32: cy,
+        };
+        unsafe {
+            rt.FillEllipse(&badge, &self.spinner_bg);
+            rt.DrawEllipse(&ring, &self.spinner_track, 4.0, None);
+            rt.SetTransform(&rot);
+            rt.DrawGeometry(&self.spinner, &self.spinner_fg, 4.0, &self.spinner_stroke);
+            rt.SetTransform(&Matrix3x2::identity());
         }
     }
 
@@ -1986,7 +2070,7 @@ impl Painter {
                 clock_text(s.duration)
             };
             self.text(rt, &total, &self.times, l.duration);
-            // Seek bar: dark track, a played section and an orange handle at its end.
+            // Seek bar: dark track, a grey preloaded section, a played section and an orange handle.
             let t = l.track;
             rt.FillRoundedRectangle(&rounded(t, 6.0), &self.track);
             let fraction = if s.duration > 0.0 {
@@ -1994,6 +2078,14 @@ impl Painter {
             } else {
                 0.0
             };
+            if let Some(buf) = s.buffered
+                && s.duration > 0.0
+                && buf > fraction
+            {
+                let bw = (buf.clamp(0.0, 1.0) as f32 * (t.w() - 4.0)).max(8.0);
+                let bfill = Rect::new(t.l + 2.0, t.t + 2.0, t.l + 2.0 + bw, t.b - 2.0);
+                rt.FillRoundedRectangle(&rounded(bfill, 4.0), &self.buffered);
+            }
             let played = (fraction as f32 * (t.w() - 4.0)).max(8.0);
             let fill = Rect::new(t.l + 2.0, t.t + 2.0, t.l + 2.0 + played, t.b - 2.0);
             rt.FillRoundedRectangle(&rounded(fill, 4.0), &self.played);

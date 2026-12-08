@@ -16,6 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::SystemTime;
 use std::{env, fs, io};
 
+use crate::cloud::{self, CloudAccountInfo, CloudItem, DriveTarget};
 use crate::net::{self, Feed, NetKind, Station};
 
 pub const VIDEO_EXTS: &[&str] = &[
@@ -46,6 +47,7 @@ pub enum Section {
     Home,
     Videos,
     Music,
+    Cloud,
     Network,
     Playlists,
     Recent,
@@ -57,6 +59,7 @@ impl Section {
             Section::Home => "Home",
             Section::Videos => "Videos",
             Section::Music => "Music",
+            Section::Cloud => "Cloud",
             Section::Network => "Network",
             Section::Playlists => "Playlists",
             Section::Recent => "Recent",
@@ -69,6 +72,7 @@ impl Section {
             Section::Home => Place::Home,
             Section::Videos => Place::Videos,
             Section::Music => Place::Music,
+            Section::Cloud => Place::Cloud,
             Section::Network => Place::Network,
             Section::Playlists => Place::Playlists,
             Section::Recent => Place::Recent,
@@ -81,6 +85,15 @@ pub enum Place {
     Home,
     Videos,
     Music,
+    Cloud,
+    /// One connected cloud account (e.g. a Google Drive account), showing its top-level views.
+    CloudAccount(String),
+    /// A Google Drive view or folder, carrying its breadcrumb trail below the account.
+    CloudDrive {
+        account: String,
+        target: DriveTarget,
+        trail: Vec<(String, DriveTarget)>,
+    },
     Network,
     Playlists,
     Recent,
@@ -114,6 +127,7 @@ impl Place {
             | Place::Artist(_)
             | Place::Genres
             | Place::Genre(_) => Section::Music,
+            Place::Cloud | Place::CloudAccount(_) | Place::CloudDrive { .. } => Section::Cloud,
             Place::Network | Place::Podcasts | Place::Podcast(_) | Place::Radio => Section::Network,
             Place::Playlists | Place::Playlist(_) => Section::Playlists,
             Place::Recent => Section::Recent,
@@ -134,6 +148,7 @@ pub enum Action {
     CreatePlaylist,
     AddNetworkStream,
     AddPodcast,
+    ConnectGoogleDrive,
 }
 
 /// A stream or podcast feed saved on the Network page.
@@ -163,6 +178,17 @@ pub fn playlist_scope(name: &str) -> String {
 
 /// How old a feed may get before showing it fetches it again, for new episodes.
 pub const FEED_REFRESH: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How old a Drive folder listing may get before showing it refreshes in the background.
+pub const CLOUD_REFRESH: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Persisted display metadata for a `gdrive://` item so Recent, Continue Watching, Favorites,
+/// and playlists keep human-readable titles across restarts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloudMeta {
+    pub name: String,
+    pub kind: MediaKind,
+    pub modified_time: Option<SystemTime>,
+}
 
 /// A podcast feed or the radio directory as last fetched: None while the fetch runs.
 pub type Fetched<T> = Option<Result<T, String>>;
@@ -266,6 +292,14 @@ pub struct Library {
     /// When each feed's last fetch started, so a stale one fetches again (`FEED_REFRESH`).
     feed_times: HashMap<String, std::time::Instant>,
     stations: Option<Fetched<Vec<Station>>>,
+    /// Connected cloud accounts (Google Drive) shown under the Cloud section.
+    cloud_accounts: Vec<CloudAccountInfo>,
+    /// Cached Google Drive folder/view listings, keyed by `(account_id, target.cache_key())`.
+    cloud_lists: HashMap<(String, String), Fetched<Vec<CloudItem>>>,
+    /// When each Drive listing's last fetch started.
+    cloud_times: HashMap<(String, String), std::time::Instant>,
+    /// Display names, media kinds, and timestamps for known `gdrive://` media paths.
+    cloud_meta: HashMap<PathBuf, CloudMeta>,
     /// Track preferences by `folder_scope` or `playlist_scope`.
     picks: HashMap<String, TrackPrefs>,
     /// Which subfolders hold media, for folder listings.
@@ -347,6 +381,8 @@ fn playlist_entry(line: &str, dir: &Path) -> Option<PathBuf> {
         None
     } else if net::is_url(line) {
         net::normalize_url(line).ok().map(PathBuf::from)
+    } else if cloud::is_cloud_url(line) {
+        Some(PathBuf::from(line))
     } else if line.contains("://") {
         // Imported playlists must not open capture devices or other FFmpeg protocols.
         None
@@ -390,6 +426,10 @@ impl Library {
             feeds: HashMap::new(),
             feed_times: HashMap::new(),
             stations: None,
+            cloud_accounts: Vec::new(),
+            cloud_lists: HashMap::new(),
+            cloud_times: HashMap::new(),
+            cloud_meta: HashMap::new(),
             picks: HashMap::new(),
             media_dirs: MediaDirs::default(),
             unreadable: false,
@@ -495,6 +535,20 @@ impl Library {
                         self.favorites.push(p);
                     }
                 }
+                ["cloudmeta", uri, kind, name]
+                    if cloud::is_cloud_url(uri) && !name.is_empty() =>
+                {
+                    if let Some(kind) = cloud::kind_from_key(kind) {
+                        self.cloud_meta.insert(
+                            PathBuf::from(uri),
+                            CloudMeta {
+                                name: name.to_owned(),
+                                kind,
+                                modified_time: None,
+                            },
+                        );
+                    }
+                }
                 _ => {}
             }
         }
@@ -558,6 +612,17 @@ impl Library {
         for a in &self.addresses {
             let name = a.name.replace(['\t', '\n', '\r'], " ");
             put(&["address", a.kind.key(), &a.url, &name]);
+        }
+        // Persist display metadata for cloud items referenced in recent history or favorites.
+        let mut referenced: HashSet<&Path> = self.recent.iter().map(|r| r.path.as_path()).collect();
+        referenced.extend(self.favorites.iter().map(PathBuf::as_path));
+        for (path, meta) in &self.cloud_meta {
+            if referenced.contains(path.as_path())
+                && let Some(uri) = path.to_str()
+            {
+                let name = meta.name.replace(['\t', '\n', '\r'], " ");
+                put(&["cloudmeta", uri, cloud::kind_key(meta.kind), &name]);
+            }
         }
         fs::create_dir_all(&self.dir)?;
         write_later(self.dir.join(STATE_FILE), out.into_bytes());
@@ -630,6 +695,84 @@ impl Library {
                     }
                 }
                 out
+            }
+            Place::Cloud => {
+                let mut out = vec![action("Connect Google Drive", Action::ConnectGoogleDrive)];
+                for acc in &self.cloud_accounts {
+                    let label = if acc.email.is_empty() {
+                        acc.display_name.clone()
+                    } else {
+                        acc.email.clone()
+                    };
+                    out.push(folder(&label, Place::CloudAccount(acc.id.clone())));
+                }
+                out
+            }
+            Place::CloudAccount(account) => {
+                let roots = [
+                    DriveTarget::MyDrive,
+                    DriveTarget::AllVideos,
+                    DriveTarget::SharedWithMe,
+                    DriveTarget::Starred,
+                    DriveTarget::SharedDrives,
+                ];
+                roots
+                    .into_iter()
+                    .map(|target| {
+                        let label = target.label();
+                        folder(
+                            label,
+                            Place::CloudDrive {
+                                account: account.clone(),
+                                target: target.clone(),
+                                trail: vec![(label.to_owned(), target)],
+                            },
+                        )
+                    })
+                    .collect()
+            }
+            Place::CloudDrive {
+                account,
+                target,
+                trail,
+            } => {
+                let key = (account.clone(), target.cache_key());
+                match self.cloud_lists.get(&key) {
+                    Some(Some(Ok(items))) if items.is_empty() => {
+                        vec![notice("No videos, audio or folders here")]
+                    }
+                    Some(Some(Ok(items))) => items
+                        .iter()
+                        .map(|item| {
+                            if item.is_folder {
+                                let child_target = DriveTarget::Folder(item.id.clone());
+                                let mut child_trail = trail.clone();
+                                child_trail.push((item.name.clone(), child_target.clone()));
+                                folder(
+                                    &item.name,
+                                    Place::CloudDrive {
+                                        account: account.clone(),
+                                        target: child_target,
+                                        trail: child_trail,
+                                    },
+                                )
+                            } else {
+                                let path = PathBuf::from(cloud::cloud_uri(account, &item.id));
+                                Entry::Media {
+                                    label: item.name.clone(),
+                                    path,
+                                    kind: item.media_kind.unwrap_or(MediaKind::Video),
+                                    subtitle: None,
+                                    album: None,
+                                    progress: None,
+                                    finished: false,
+                                }
+                            }
+                        })
+                        .collect(),
+                    Some(Some(Err(e))) => vec![notice(e)],
+                    _ => vec![notice("Loading Google Drive...")],
+                }
             }
             Place::Network => {
                 let mut out = vec![
@@ -770,7 +913,7 @@ impl Library {
         // A file deleted or on a drive since unplugged would only show a blank card.
         let of_kind = |kind| {
             let recent = self.recent.iter();
-            recent.filter(move |r| media_kind(&r.path) == Some(kind))
+            recent.filter(move |r| self.media_kind_of(&r.path) == Some(kind))
         };
 
         // A video deleted, or on a drive since unplugged, would only show a blank thumbnail.
@@ -778,7 +921,7 @@ impl Library {
             .filter(|r| {
                 r.fraction()
                     .is_some_and(|f| (RESUME_FROM..FINISHED_AT).contains(&f))
-                    && found(&r.path) != Some(Found::Nothing)
+                    && (cloud::is_cloud_path(&r.path) || found(&r.path) != Some(Found::Nothing))
             })
             .take(HOME_RECENT)
             .map(|r| self.file_media(&r.path))
@@ -883,6 +1026,28 @@ impl Library {
                     place.clone(),
                 ));
             }
+            Place::CloudAccount(account) => {
+                out.push(crumb(
+                    &self.cloud_account_label(account),
+                    Place::CloudAccount(account.clone()),
+                ));
+            }
+            Place::CloudDrive { account, trail, .. } => {
+                out.push(crumb(
+                    &self.cloud_account_label(account),
+                    Place::CloudAccount(account.clone()),
+                ));
+                for (i, (label, target)) in trail.iter().enumerate() {
+                    out.push(crumb(
+                        label,
+                        Place::CloudDrive {
+                            account: account.clone(),
+                            target: target.clone(),
+                            trail: trail[..=i].to_vec(),
+                        },
+                    ));
+                }
+            }
             Place::Radio => out.push(crumb("Radio", Place::Radio)),
             _ => {}
         }
@@ -957,8 +1122,8 @@ impl Library {
             .map_or_else(|| net::url_name(url), |a| a.name.clone())
     }
 
-    /// Whether `place` shows something not fetched yet, or a feed fetched longer than
-    /// `FEED_REFRESH` ago, and so needs a fetch.
+    /// Whether `place` shows something not fetched yet, or a feed/cloud folder fetched longer than
+    /// its refresh interval ago, and so needs a fetch.
     pub fn wants_fetch(&self, place: &Place) -> bool {
         match place {
             Place::Podcast(url) => match self.feeds.get(url) {
@@ -969,12 +1134,24 @@ impl Library {
                 _ => false,
             },
             Place::Radio => self.stations.is_none(),
+            Place::CloudDrive {
+                account, target, ..
+            } => {
+                let key = (account.clone(), target.cache_key());
+                match self.cloud_lists.get(&key) {
+                    None => true,
+                    Some(Some(Ok(_))) => {
+                        (self.cloud_times.get(&key)).is_none_or(|t| t.elapsed() > CLOUD_REFRESH)
+                    }
+                    _ => false,
+                }
+            }
             _ => false,
         }
     }
 
-    /// Marks a fetch as running, so `wants_fetch` asks only once. A feed being fetched again
-    /// keeps showing its episodes meanwhile.
+    /// Marks a fetch as running, so `wants_fetch` asks only once. A feed or cloud folder being
+    /// fetched again keeps showing its entries meanwhile.
     pub fn fetching(&mut self, place: &Place) {
         match place {
             Place::Podcast(url) => {
@@ -983,8 +1160,77 @@ impl Library {
                 self.feeds.entry(url.clone()).or_insert(None);
             }
             Place::Radio => self.stations = Some(None),
+            Place::CloudDrive {
+                account, target, ..
+            } => {
+                let key = (account.clone(), target.cache_key());
+                self.cloud_times.insert(key.clone(), std::time::Instant::now());
+                self.cloud_lists.entry(key).or_insert(None);
+            }
             _ => {}
         }
+    }
+
+    /// Replaces the list of connected cloud accounts shown under Cloud.
+    pub fn set_cloud_accounts(&mut self, accounts: Vec<CloudAccountInfo>) {
+        self.cloud_accounts = accounts;
+    }
+
+    pub fn cloud_account_label(&self, account_id: &str) -> String {
+        self.cloud_accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| {
+                if a.email.is_empty() {
+                    a.display_name.clone()
+                } else {
+                    a.email.clone()
+                }
+            })
+            .unwrap_or_else(|| "Google Drive".to_owned())
+    }
+
+    /// Stores a completed Google Drive folder/view listing and caches item titles/timestamps.
+    pub fn cloud_fetched(
+        &mut self,
+        account: &str,
+        target: &DriveTarget,
+        result: Result<Vec<CloudItem>, String>,
+    ) {
+        let key = (account.to_owned(), target.cache_key());
+        if let Err(e) = &result
+            && matches!(self.cloud_lists.get(&key), Some(Some(Ok(_))))
+        {
+            eprintln!("cloud: can't refresh {}: {e}", target.cache_key());
+            return;
+        }
+        if let Ok(items) = &result {
+            for item in items {
+                if item.is_folder {
+                    continue;
+                }
+                let path = PathBuf::from(cloud::cloud_uri(account, &item.id));
+                self.cloud_meta.insert(
+                    path,
+                    CloudMeta {
+                        name: item.name.clone(),
+                        kind: item.media_kind.unwrap_or(MediaKind::Video),
+                        modified_time: item.modified_time,
+                    },
+                );
+            }
+        }
+        self.cloud_lists.insert(key, Some(result));
+    }
+
+    /// Clears cached Google Drive listings (e.g. on Resync or account disconnect).
+    pub fn forget_cloud_folders(&mut self) {
+        self.cloud_lists.clear();
+        self.cloud_times.clear();
+    }
+
+    pub fn cloud_item_label(&self, path: &Path) -> Option<&str> {
+        self.cloud_meta.get(path).map(|m| m.name.as_str())
     }
 
     /// A feed fetch finished. A feed whose title is known now gets it as its name. A refresh
@@ -1017,6 +1263,14 @@ impl Library {
                 self.feeds.remove(url);
             }
             Place::Radio if matches!(self.stations, Some(Some(Err(_)))) => self.stations = None,
+            Place::CloudDrive {
+                account, target, ..
+            } => {
+                let key = (account.clone(), target.cache_key());
+                if matches!(self.cloud_lists.get(&key), Some(Some(Err(_)))) {
+                    self.cloud_lists.remove(&key);
+                }
+            }
             _ => {}
         }
     }
@@ -1337,7 +1591,7 @@ impl Library {
             let name = stem_of(path);
             return is(Found::File).then(|| folder(&name, Place::Playlist(name.clone())));
         }
-        if media_kind(path).is_some() {
+        if cloud::is_cloud_path(path) || self.media_kind_of(path).is_some() {
             return Some(self.file_media(path));
         }
         let section = self.section_of(path).unwrap_or(Section::Videos);
@@ -1375,6 +1629,14 @@ impl Library {
     /// moment the first time. None until then; the page is redone when they come (see
     /// [`Library::media_folders_changed`]).
     pub fn modified_times(&self, paths: &[PathBuf]) -> Option<Vec<Option<SystemTime>>> {
+        if paths.iter().any(|p| cloud::is_cloud_path(p)) {
+            return Some(
+                paths
+                    .iter()
+                    .map(|p| self.cloud_meta.get(p).and_then(|m| m.modified_time))
+                    .collect(),
+            );
+        }
         self.media_dirs.times(paths, PAGE)
     }
 
@@ -1393,8 +1655,42 @@ impl Library {
         self.track_at.get(path).map(|&i| &self.tracks[i])
     }
 
+    /// Media kind of a local path or a known `gdrive://` item.
+    fn media_kind_of(&self, path: &Path) -> Option<MediaKind> {
+        if let Some(meta) = self.cloud_meta.get(path) {
+            return Some(meta.kind);
+        }
+        if cloud::is_cloud_path(path) {
+            return Some(MediaKind::Video);
+        }
+        media_kind(path)
+    }
+
     /// A file shown by name, with its artist and album when the music index knows them.
     fn file_media(&self, path: &Path) -> Entry {
+        if let Some(meta) = self.cloud_meta.get(path) {
+            return Entry::Media {
+                label: meta.name.clone(),
+                path: path.to_path_buf(),
+                kind: meta.kind,
+                subtitle: Some("Google Drive".into()),
+                album: None,
+                progress: None,
+                finished: false,
+            };
+        }
+        if cloud::is_cloud_path(path) {
+            return Entry::Media {
+                label: cloud::lookup_display_name(path)
+                    .unwrap_or_else(|| "Google Drive Video".into()),
+                path: path.to_path_buf(),
+                kind: MediaKind::Video,
+                subtitle: Some("Google Drive".into()),
+                album: None,
+                progress: None,
+                finished: false,
+            };
+        }
         let track = self.track(path);
         let artist = track.and_then(|t| t.artist.clone());
         media(
@@ -2676,6 +2972,7 @@ mod tests {
     /// Lines the list leaves out (other protocols, broken addresses) don't count toward the
     /// index removal takes, so the item shown is the one that goes.
     #[test]
+    #[allow(clippy::join_absolute_paths)]
     fn remove_from_playlist_counts_as_the_list_does() {
         let tmp = TempDir::new();
         let mut lib = Library::open(&tmp.0, false);
@@ -3113,5 +3410,101 @@ mod tests {
         };
         lib.set_tracks(lib.music_files().into_iter().map(untagged).collect());
         assert_eq!(labels(&lib.entries(&Place::Songs)), "b|c");
+    }
+
+    #[test]
+    fn cloud_pages_crumbs_history_and_playlists_roundtrip() {
+        let tmp = TempDir::new();
+        let state = tmp.0.join("state");
+        let mut lib = Library::open(&state, false);
+        let acc = CloudAccountInfo {
+            id: "gd_0123456789abcdef".into(),
+            email: "viewer@example.com".into(),
+            display_name: "Viewer".into(),
+        };
+        lib.set_cloud_accounts(vec![acc.clone()]);
+        assert_eq!(
+            labels(&lib.entries(&Place::Cloud)),
+            "Connect Google Drive|viewer@example.com"
+        );
+        let acct_place = Place::CloudAccount(acc.id.clone());
+        assert_eq!(
+            labels(&lib.entries(&acct_place)),
+            "My Drive|All Videos|Shared with me|Starred|Shared Drives"
+        );
+
+        let drive_place = Place::CloudDrive {
+            account: acc.id.clone(),
+            target: DriveTarget::MyDrive,
+            trail: vec![("My Drive".into(), DriveTarget::MyDrive)],
+        };
+        assert!(lib.wants_fetch(&drive_place));
+        lib.fetching(&drive_place);
+        assert!(!lib.wants_fetch(&drive_place));
+
+        let video_uri = cloud::cloud_uri(&acc.id, "file_video_1");
+        let video_path = PathBuf::from(&video_uri);
+        lib.cloud_fetched(
+            &acc.id,
+            &DriveTarget::MyDrive,
+            Ok(vec![
+                CloudItem {
+                    id: "fld_movies".into(),
+                    name: "Movies".into(),
+                    is_folder: true,
+                    media_kind: None,
+                    size: None,
+                    modified_time: None,
+                    duration_secs: None,
+                    thumbnail_url: None,
+                    subtitles: Vec::new(),
+                },
+                CloudItem {
+                    id: "file_video_1".into(),
+                    name: "Interstellar.mkv".into(),
+                    is_folder: false,
+                    media_kind: Some(MediaKind::Video),
+                    size: Some(4_000_000_000),
+                    modified_time: None,
+                    duration_secs: Some(10_140.0),
+                    thumbnail_url: Some("https://lh3.googleusercontent.com/t=s220".into()),
+                    subtitles: Vec::new(),
+                },
+            ]),
+        );
+        assert_eq!(labels(&lib.entries(&drive_place)), "Movies|Interstellar.mkv");
+
+        // Nested folder breadcrumbs: Cloud > viewer@example.com > My Drive > Movies.
+        let nested = Place::CloudDrive {
+            account: acc.id.clone(),
+            target: DriveTarget::Folder("fld_movies".into()),
+            trail: vec![
+                ("My Drive".into(), DriveTarget::MyDrive),
+                ("Movies".into(), DriveTarget::Folder("fld_movies".into())),
+            ],
+        };
+        let crumb_labels: Vec<String> = lib.crumbs(&nested).into_iter().map(|c| c.label).collect();
+        assert_eq!(
+            crumb_labels,
+            vec!["Cloud", "viewer@example.com", "My Drive", "Movies"]
+        );
+
+        // Record mid-movie progress, favorite, add to playlist, persist and reload.
+        lib.record_position(&video_path, 1200.0, 10_140.0);
+        lib.set_favorite(&video_path, true);
+        lib.create_playlist("Cloud Favs").unwrap();
+        lib.add_to_playlist("Cloud Favs", &video_path).unwrap();
+        lib.save().unwrap();
+
+        let reloaded = Library::open(&state, false);
+        assert_eq!(reloaded.resume_position(&video_path), Some(1200.0));
+        assert_eq!(reloaded.playlist_items("Cloud Favs"), vec![video_path.clone()]);
+        assert_eq!(
+            reloaded.cloud_item_label(&video_path),
+            Some("Interstellar.mkv")
+        );
+        let home_labels = labels(&reloaded.entries(&Place::Home));
+        assert!(home_labels.contains("Interstellar.mkv"));
+        assert!(home_labels.contains("Continue Watching"));
     }
 }
